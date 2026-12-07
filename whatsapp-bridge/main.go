@@ -871,6 +871,9 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// Names are copied from what whatsmeow knows, a moment after it learns more
+	names := &contactSyncer{client: client, store: messageStore, logger: logger}
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
@@ -881,9 +884,14 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+			names.Kick()
+
+		case *events.Contact, *events.PushName, *events.BusinessName:
+			names.Kick()
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			names.Kick()
 
 		case *events.LoggedOut:
 			// Stop rather than answer from a stale database; the MCP server
@@ -972,9 +980,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
-	if err == nil && existingName != "" {
-		// Chat exists with a name, use that
-		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
+	if err == nil && existingName != "" && (jid.Server == "g.us" || !needsName(existingName, jid)) {
+		// Chat exists with a real name, use that
 		return existingName
 	}
 
@@ -983,7 +990,6 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 	if jid.Server == "g.us" {
 		// This is a group chat
-		logger.Infof("Getting name for group: %s", chatJID)
 
 		// Use conversation data if provided (from history sync)
 		if conversation != nil {
@@ -1027,24 +1033,14 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			}
 		}
 
-		logger.Infof("Using group name: %s", name)
 	} else {
-		// This is an individual contact
-		logger.Infof("Getting name for contact: %s", chatJID)
-
-		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
-		} else if sender != "" {
-			// Fallback to sender
-			name = sender
+		// One person: the best name for either of their two addresses, and
+		// their number when there is none
+		if n := contactName(client, jid); n.Name != "" {
+			name = n.shown()
 		} else {
-			// Last fallback to JID
 			name = jid.User
 		}
-
-		logger.Infof("Using contact name: %s", name)
 	}
 
 	return name

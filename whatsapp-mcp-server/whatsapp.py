@@ -167,10 +167,39 @@ def _chat(row) -> Chat:
     )
 
 
+def _has_contacts(cursor) -> bool:
+    """Bridges older than the contacts table (user_version 3) don't have it."""
+    cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contacts'")
+    return cursor.fetchone() is not None
+
+
+def _contact_label(cursor, sender: str) -> Optional[str]:
+    """The sender's name from the address book, WhatsApp Business or their own
+    profile, with the phone number so two people with the same name stay apart.
+    Profile names anyone can choose start with ~, like in WhatsApp."""
+    user = sender.split('@')[0]
+    # Senders are stored as a bare number, which may be a phone number or a private ID
+    jids = (sender,) if '@' in sender else (user + '@lid', user + '@s.whatsapp.net')
+    cursor.execute(
+        f"SELECT phone, name, source FROM contacts WHERE jid IN ({','.join('?' * len(jids))})", jids)
+    people = set(cursor.fetchall())
+    if not people:
+        return None
+    if len(people) > 1:  # the number means different people as a phone number and as a private ID
+        return user
+    phone, name, source = people.pop()
+    return f"{'~' if source == 'push' else ''}{name} ({phone or user})"
+
+
 def get_sender_name(sender_jid: str) -> str:
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
+
+        if _has_contacts(cursor):
+            label = _contact_label(cursor, sender_jid)
+            if label:
+                return label
 
         # First try matching by exact JID
         cursor.execute("""
@@ -458,24 +487,34 @@ def search_contacts(query: str) -> List[Contact]:
         # Split query into characters to support partial matching
         search_pattern = '%' + _like(query) + '%'
 
-        cursor.execute("""
-            SELECT DISTINCT
-                jid,
-                name
-            FROM chats
-            WHERE
-                (LOWER(name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\\')
-                AND jid NOT LIKE '%@g.us'
-            ORDER BY name, jid
-            LIMIT 50
-        """, (search_pattern, search_pattern))
+        match = "(LOWER(c.name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(c.jid) LIKE LOWER(?) ESCAPE '\\')"
+        if _has_contacts(cursor):
+            # Chats, plus people known only from groups; real names before ~profile names
+            cursor.execute(f"""
+                SELECT jid, name, phone FROM (
+                SELECT c.jid, c.name, k.phone FROM chats c LEFT JOIN contacts k ON k.jid = c.jid
+                WHERE {match} AND c.jid NOT LIKE '%@g.us'
+                UNION ALL
+                SELECT c.jid, CASE c.source WHEN 'push' THEN '~' || c.name ELSE c.name END, c.phone
+                FROM contacts c
+                WHERE ({match} OR c.phone LIKE ? ESCAPE '\\') AND c.jid NOT IN (SELECT jid FROM chats))
+                ORDER BY name LIKE '~%', name, jid
+                LIMIT 50
+            """, (search_pattern, search_pattern, search_pattern, search_pattern, search_pattern))
+        else:
+            cursor.execute(f"""
+                SELECT c.jid, c.name, NULL FROM chats c
+                WHERE {match} AND c.jid NOT LIKE '%@g.us'
+                ORDER BY c.name, c.jid
+                LIMIT 50
+            """, (search_pattern, search_pattern))
 
         contacts = cursor.fetchall()
 
         result = []
         for contact_data in contacts:
             contact = Contact(
-                phone_number=contact_data[0].split('@')[0],
+                phone_number=contact_data[2] or contact_data[0].split('@')[0],
                 name=contact_data[1],
                 jid=contact_data[0]
             )

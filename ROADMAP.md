@@ -14,10 +14,11 @@ What comes next, from a review (December 2026) of every open issue in [lharries/
 - Times stored in UTC, with a one-time rewrite of older databases and a backup first (lharries#146).
 - One row per chat with its real last message; `get_contact_chats` returns each chat once (lharries#282).
 - Indexes, WAL, upserts and versioned migrations for older databases (lharries#39, #278, #286).
+- Real names instead of long numbers: a `contacts` table from the phone's address book, business names and profile names (marked `~`, as WhatsApp does), private IDs (LID) linked to their phone number, kept current on contact and name changes (lharries#9, #48, #66 partly).
 
 ## Next: correctness (bugs people hit every day)
 
-1. **One person, one chat (LID)** (lharries#9, #48, #66, #198, #266): LID chats split from phone chats, and older rows store group senders as whole JIDs. Normalize with `SenderAlt` / `Store.LIDs.GetPNForLID`, migrate old rows, update names on `events.Contact` / `events.PushName`.
+1. **One person, one chat (LID)** (lharries#198, #266): a person's private-ID chat and phone chat are still two chats, and older rows store group senders as whole JIDs. Merge them with `SenderAlt` / `Store.LIDs.GetPNForLID` and migrate old rows.
 2. **Python dependencies**: `mcp` 1.6.0 is pinned and later versions reject our tools' declared return types. Fix the return types, pin `mcp<2`, then `uv lock --upgrade` (old h11/starlette/urllib3 advisories).
 3. **Older media**: ask the phone to re-upload expired media (`SendMediaRetryReceipt`) (lharries#222).
 4. **Presence pulse** after connect (verygoodplugins#319).

@@ -233,7 +233,7 @@ func TestMigrationFromAnOlderDatabase(t *testing.T) {
 		}
 		var version int
 		s.db.QueryRow("PRAGMA user_version").Scan(&version)
-		if version != 2 {
+		if version != 3 {
 			t.Fatalf("user_version = %d", version)
 		}
 		got := map[string]string{}
