@@ -15,7 +15,8 @@ This is a maintained continuation of [lharries/whatsapp-mcp](https://github.com/
 - **Captions are kept.** A photo, video or document sent with words now has those words as its message text, also for history sync.
 - **The bridge starts by itself.** The MCP server starts the bridge when a tool needs it and stops it when the server exits.
 - **`list_chats(include_last_message=False)`** no longer fails.
-- **Security** (below): the API needs a token and only listens on this computer, downloaded file names cannot escape the store folder, and files are only sent from your user folders.
+- **Security** (below): the API needs a token and only answers this computer, downloaded file names cannot escape the store folder, files are only sent from one outbox folder, and Status/broadcast/channel recipients are refused. Optional read-only mode and recipient allowlist.
+- **Safer lookups:** a phone number is matched exactly (a number inside a longer one no longer picks the wrong person), and search treats `%` and `_` literally.
 
 Issues and pull requests are welcome; small, focused PRs are the easiest to review.
 
@@ -79,8 +80,13 @@ Keep your `whatsapp-bridge/store/` folder (it holds the login and your messages)
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `WHATSAPP_MEDIA_ROOTS` | Downloads, Desktop, Documents, Pictures, Movies, Videos, Music and the temporary folders | Folders files may be sent from, as a PATH-style list (`:` on macOS/Linux, `;` on Windows). |
+| `WHATSAPP_MEDIA_ROOTS` | `whatsapp-bridge/outbox` | Folders files may be sent from, as a PATH-style list (`:` on macOS/Linux, `;` on Windows). By default the agent copies a file into the outbox, then sends it. |
+| `WHATSAPP_READ_ONLY` | off | `1` refuses every send: the agent can only read and search. |
+| `WHATSAPP_ALLOWED_RECIPIENTS` | anyone | Comma-separated phone numbers or JIDs; sends to anyone else are refused. |
+| `WHATSAPP_BRIDGE_PORT` | `8080` | Port of the bridge's local API. Set the same value for the bridge and the MCP server. |
 | `WHATSAPP_BRIDGE_TOKEN` | the random token in `whatsapp-bridge/store/.bridge-token` | API token, if the bridge and MCP server do not share a checkout. Set the same value for both. |
+
+Set them for the MCP server in your client's config (`"env": { "WHATSAPP_READ_ONLY": "1" }`); the bridge it starts inherits them.
 
 ### Windows Compatibility
 
@@ -106,10 +112,12 @@ Without this setup, you'll likely run into errors like:
 
 ## Security
 
-- **The API only answers this computer's MCP server.** The bridge listens on `127.0.0.1:8080`, and every call needs the token from `whatsapp-bridge/store/.bridge-token` (created on first start, readable only by you), a JSON body and a localhost `Host` header. A web page you visit cannot drive it, and DNS rebinding is refused.
-- **Downloaded file names are cleaned.** A sender chooses a document's name; it is reduced to one plain file name and prefixed with the message ID, so a file named `../../.zshrc` cannot be written outside `store/`.
-- **Files are only sent from your user folders** (see `WHATSAPP_MEDIA_ROOTS`), never from the bridge's own `store/`, and links are resolved before the check. This keeps a prompt injection from sending, say, `~/.ssh` or your WhatsApp login.
-- **`store/` is private** (0700): it holds your WhatsApp login and every message. It is in `.gitignore`; never commit or share it.
+- **The API only answers this computer's MCP server.** The bridge listens on `127.0.0.1`, and every call needs the token from `whatsapp-bridge/store/.bridge-token` (created on first start, readable only by you), a localhost `Host` header and, with a body, JSON. A web page you visit cannot drive it, and DNS rebinding is refused. The MCP server calls `127.0.0.1` (not `localhost`, which may try `::1` first, where another program could listen) and checks `/api/health` before trusting the port.
+- **Downloaded file names are cleaned.** A sender chooses a document's name; it is reduced to one plain file name (no folders, no invisible right-to-left characters) and prefixed with the message ID, so a file named `../../.zshrc` cannot be written outside `store/`.
+- **Files are only sent from the outbox** (`whatsapp-bridge/outbox`, or `WHATSAPP_MEDIA_ROOTS`). The bridge opens the file first and checks where the opened file really is, so links, hard links, other letter case or swapping a file mid-check do not get around it, and nothing inside `store/` is ever sent. Voice messages are converted by the bridge after that check, and ffmpeg may only read audio and video formats (no playlists that name other files).
+- **Recipients:** Status (`status@broadcast`), broadcast lists, channels and bots are refused. `WHATSAPP_READ_ONLY` and `WHATSAPP_ALLOWED_RECIPIENTS` narrow it further.
+- **Message text cannot fake transcript lines**: line breaks inside a message are shown as `\n`.
+- **`store/` is private**: the folder and every file in it are made readable only by you on each start. Message text is not written to `bridge.log`. `store/` is in `.gitignore`; never commit or share it.
 
 Found a vulnerability? Please report it privately through GitHub's *Report a vulnerability* button on this repository (see [SECURITY.md](SECURITY.md)), not in a public issue.
 
@@ -179,6 +187,8 @@ By default, just the metadata of the media is stored in the local database. The 
 - If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
 - The MCP server starts the bridge itself; its output is in `whatsapp-bridge/store/bridge.log`. If a tool says WhatsApp is not linked, run `./whatsapp-bridge` by hand once and scan the QR code.
 - `Missing or wrong token` (401): the bridge and the MCP server read different tokens. Restart your MCP client after updating, or set the same `WHATSAPP_BRIDGE_TOKEN` for both.
+- `Another program is using port 8080`: something else listens there (or an older bridge without `/api/health` is still running: stop it). Set `WHATSAPP_BRIDGE_PORT` to a free port.
+- `refusing to send …: copy it into …/outbox first`: put the file in `whatsapp-bridge/outbox`, or add its folder to `WHATSAPP_MEDIA_ROOTS`.
 
 ### Authentication Issues
 

@@ -8,3 +8,4 @@ whatsapp-bridge/whatsapp-bridge
 __pycache__/
 .venv/
 .DS_Store
+whatsapp-bridge/outbox/

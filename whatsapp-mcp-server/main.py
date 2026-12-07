@@ -151,7 +151,8 @@ def get_last_interaction(jid: str) -> str:
 def get_message_context(
     message_id: str,
     before: int = 5,
-    after: int = 5
+    after: int = 5,
+    chat_jid: Optional[str] = None
 ) -> Dict[str, Any]:
     """Get context around a specific WhatsApp message.
     
@@ -159,8 +160,9 @@ def get_message_context(
         message_id: The ID of the message to get context for
         before: Number of messages to include before the target message (default 5)
         after: Number of messages to include after the target message (default 5)
+        chat_jid: The chat the message is in. Needed when the same message ID is in more than one chat.
     """
-    context = whatsapp_get_message_context(message_id, before, after)
+    context = whatsapp_get_message_context(message_id, before, after, chat_jid)
     return context
 
 @mcp.tool()
@@ -201,7 +203,9 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document)
+        media_path: The absolute path to the media file to send (image, video, document).
+                    Files are only sent from the bridge's outbox folder (whatsapp-bridge/outbox)
+                    or the folders in WHATSAPP_MEDIA_ROOTS; copy the file there first.
     
     Returns:
         A dictionary containing success status and a status message
@@ -217,12 +221,13 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
 @mcp.tool()
 @needs_bridge
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
-    """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
+    """Send any audio file as a WhatsApp voice message to the specified recipient. For group messages use the JID. The bridge converts non-.ogg audio with ffmpeg; if ffmpeg is missing, use send_file instead.
     
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
+        media_path: The absolute path to the audio file to send, in the bridge's outbox folder
+                    (whatsapp-bridge/outbox) or a WHATSAPP_MEDIA_ROOTS folder
     
     Returns:
         A dictionary containing success status and a status message
@@ -245,19 +250,18 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     Returns:
         A dictionary containing success status, a status message, and the file path if successful
     """
-    file_path = whatsapp_download_media(message_id, chat_jid)
-    
-    if file_path:
-        return {
-            "success": True,
-            "message": "Media downloaded successfully",
-            "file_path": file_path
-        }
-    else:
+    try:
+        file_path = whatsapp_download_media(message_id, chat_jid)
+    except RuntimeError as e:
         return {
             "success": False,
-            "message": "Failed to download media"
+            "message": f"Failed to download media: {e}"
         }
+    return {
+        "success": True,
+        "message": "Media downloaded successfully",
+        "file_path": file_path
+    }
 
 if __name__ == "__main__":
     # Start the bridge on demand; it stops when this server exits
