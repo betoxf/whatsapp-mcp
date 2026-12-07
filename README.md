@@ -11,9 +11,9 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB" alt="MIT license"></a>
     <img src="https://img.shields.io/badge/MCP-server-111827" alt="MCP server">
-    <img src="https://img.shields.io/badge/bridge-Go%201.26-00ADD8" alt="Go bridge">
-    <img src="https://img.shields.io/badge/server-Python%203.11%2B-3776AB" alt="Python 3.11 or newer">
-    <img src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-111827" alt="macOS, Linux and Windows">
+    <img src="https://img.shields.io/badge/bridge-Go_1.26-00ADD8" alt="Go bridge">
+    <img src="https://img.shields.io/badge/server-Python_3.11%2B-3776AB" alt="Python 3.11 or newer">
+    <img src="https://img.shields.io/badge/runs%20on-macOS_%7C_Linux_%7C_Windows-111827" alt="macOS, Linux and Windows">
   </p>
 
   <p>
