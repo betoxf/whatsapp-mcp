@@ -1,211 +1,336 @@
-# WhatsApp MCP Server
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/whatsapp-mcp-logo-dark.svg">
+    <img src="assets/brand/whatsapp-mcp-logo-light.svg" alt="WhatsApp MCP logo: a chat bubble with a command prompt in it" width="120">
+  </picture>
 
-A Model Context Protocol (MCP) server for your personal WhatsApp: search and read your messages (including images, videos, documents and audio), search your contacts, and send messages and files to people or groups.
+  <h3>WhatsApp MCP</h3>
+  <p><strong>Your WhatsApp, ready for your agent.</strong></p>
+  <p>An MCP server that lets Claude, Cursor and other agents search your chats, read photos and documents, and send messages and files from your own WhatsApp account. A small bridge on your computer signs in as a linked device and keeps your messages in a local database.</p>
 
-It connects to your **personal WhatsApp account** as a linked device through the WhatsApp Web multi-device API (the [whatsmeow](https://github.com/tulir/whatsmeow) library). Your messages are stored in a local SQLite database and only reach an LLM (such as Claude) when the agent reads them through a tool.
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB" alt="MIT license"></a>
+    <img src="https://img.shields.io/badge/MCP-server-111827" alt="MCP server">
+    <img src="https://img.shields.io/badge/bridge-Go%201.26-00ADD8" alt="Go bridge">
+    <img src="https://img.shields.io/badge/server-Python%203.11%2B-3776AB" alt="Python 3.11 or newer">
+    <img src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-111827" alt="macOS, Linux and Windows">
+  </p>
 
-![WhatsApp MCP](./example-use.png)
+  <p>
+    <a href="#install">Install</a> ·
+    <a href="#quick-start">Quick start</a> ·
+    <a href="#tools">Tools</a> ·
+    <a href="#settings">Settings</a> ·
+    <a href="#how-it-works">How it works</a> ·
+    <a href="#security">Security</a> ·
+    <a href="#faq">FAQ</a> ·
+    <a href="ROADMAP.md">Roadmap</a> ·
+    <a href="SECURITY.md">Report a vulnerability</a>
+  </p>
+</div>
 
-## Why this version
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.png">
+    <img src="assets/readme/hero-light.png" alt="Illustration: you ask your agent what Sam said about Friday's delivery. The agent searches your WhatsApp messages, quotes Sam asking to move it to Saturday at 9 AM, and asks your OK before sending the reply. Next to it, your phone with the bridge as a linked device, and a note that messages stay in a database on your computer." width="880">
+  </picture>
+</p>
 
-This is a maintained continuation of [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) by Luke Harries, which has had no merges since July 2025 while WhatsApp kept changing. It keeps the same layout, tools and database, so an existing install moves over without a new QR scan. Fixed so far:
+## Why this one
 
-- **Connects again.** whatsmeow is updated; the old version is refused by WhatsApp with `Client outdated (405)`.
-- **Media downloads work.** Every download failed with 403 because the signed part of the media URL was dropped.
-- **Captions are kept.** A photo, video or document sent with words now has those words as its message text, also for history sync.
-- **The bridge starts by itself.** The MCP server starts the bridge when a tool needs it and stops it when the server exits.
-- **`list_chats(include_last_message=False)`** no longer fails.
-- **Security** (below): the API needs a token and only answers this computer, downloaded file names cannot escape the store folder, files are only sent from one outbox folder, and Status/broadcast/channel recipients are refused. Optional read-only mode and recipient allowlist.
-- **Safer lookups:** a phone number is matched exactly (a number inside a longer one no longer picks the wrong person), and search treats `%` and `_` literally.
+This is a maintained continuation of [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) by Luke
+Harries, which has had no merges since July 2025 while WhatsApp kept changing. It keeps the same tools, folders and
+database, so an existing install [moves over](#moving-over-from-lharrieswhatsapp-mcp) without scanning a new QR code.
 
-Issues and pull requests are welcome; small, focused PRs are the easiest to review.
+| Capability | What it gives you |
+| --- | --- |
+| Connects today | whatsmeow is current, so WhatsApp no longer refuses the bridge with `Client outdated (405)`. |
+| Reads everything | Text, captions, locations, contacts, polls, stickers, and disappearing, view-once and edited messages, live and from history. |
+| Sees what it sent | Messages your agent sends are saved too, with their ID, so it can quote and follow up on them. |
+| Keeps edits and deletes | An edit replaces the text and a delete removes it, but only when the person who wrote the message made it. |
+| Opens media | Photos, videos, voice notes and documents download to a file the agent can open. |
+| Sends files and voice | Images, videos and documents, and any audio as a playable voice message (ffmpeg converts it). |
+| Correct times | Times are stored in UTC and shown in your time zone, so "after Monday 9 AM" means what you think. |
+| Fast lists | Indexes and one row per chat: listing chats or a chat's history takes milliseconds on tens of thousands of messages. |
+| Starts by itself | The MCP server starts the bridge when a tool needs it and stops it when it exits. |
+| Locked to your computer | The bridge only answers `127.0.0.1`, with a token only you can read. A web page can't drive it. |
+| Sends only what you put out | Files go out only from one outbox folder. Status, broadcast lists, channels and bots are refused. |
+| You set the limits | Read-only mode, or a list of the only people it may send to. |
 
-> *Caution:* like most MCP servers that read private data and can send messages, this one is exposed to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): a prompt injection in a message could try to make the agent send your data somewhere. The limits below make that harder, not impossible. Keep your MCP client asking before tools that send.
+> [!CAUTION]
+> Like any MCP server that reads private data and can send messages, this one is exposed to
+> [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): a message written to trick your
+> agent could try to make it send your data somewhere. The limits above make that harder, not impossible. Keep your MCP
+> client asking before every tool that sends, or turn on [read-only mode](#settings).
 
-## Installation
+## Install
 
-### Prerequisites
+You need:
 
-- Go 1.26 or newer
-- Python 3.11+ and [uv](https://docs.astral.sh/uv/) (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
-- Claude Desktop, Claude Code, Cursor or another MCP client
-- FFmpeg (_optional_), only to send audio as playable voice messages. Without it, `send_file` still sends raw audio.
+- [Go](https://go.dev/dl/) 1.26 or newer, with a C compiler (on Windows, [see below](#windows))
+- Python 3.11 or newer and [uv](https://docs.astral.sh/uv/) (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
+- An MCP client: Claude Code, Claude Desktop, Cursor or another
+- [ffmpeg](https://ffmpeg.org) (optional), only to turn other audio into voice messages
 
-### Steps
+**1. Clone it and build the bridge**
 
-1. **Clone this repository**
+```bash
+git clone https://github.com/betoxf/whatsapp-mcp.git
+cd whatsapp-mcp/whatsapp-bridge
+go build -o whatsapp-bridge .
+```
 
-   ```bash
-   git clone https://github.com/betoxf/whatsapp-mcp.git
-   cd whatsapp-mcp
-   ```
+**2. Link it to your phone, once**
 
-2. **Build the bridge and link your phone once**
+```bash
+./whatsapp-bridge
+```
 
-   ```bash
-   cd whatsapp-bridge
-   go build -o whatsapp-bridge .
-   ./whatsapp-bridge
-   ```
+Scan the QR code with WhatsApp on your phone (**Settings > Linked Devices > Link a device**). When it says it is
+connected, stop it with Ctrl+C. From now on the MCP server starts the bridge when it needs it. After about 20 days
+without use, WhatsApp may ask you to link it again.
 
-   Scan the QR code with WhatsApp on your phone (Settings > Linked Devices). Once it says it is connected, stop it with Ctrl+C. From now on the MCP server starts the bridge when it needs it. You may need to scan again after about 20 days without use.
+**3. Add the server to your MCP client**
 
-3. **Add the MCP server to your client**
+Claude Code:
 
-   ```json
-   {
-     "mcpServers": {
-       "whatsapp": {
-         "command": "{{PATH_TO_UV}}",
-         "args": [
-           "--directory",
-           "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server",
-           "run",
-           "main.py"
-         ]
-       }
-     }
-   }
-   ```
+```bash
+claude mcp add whatsapp -- uv --directory /path/to/whatsapp-mcp/whatsapp-mcp-server run main.py
+```
 
-   `{{PATH_TO_UV}}` is the output of `which uv`. For Claude Desktop the file is `~/Library/Application Support/Claude/claude_desktop_config.json`; for Cursor, `~/.cursor/mcp.json`.
+Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`), Cursor (`~/.cursor/mcp.json`)
+and most other clients:
 
-4. **Restart your MCP client.**
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "/path/to/uv",
+      "args": ["--directory", "/path/to/whatsapp-mcp/whatsapp-mcp-server", "run", "main.py"]
+    }
+  }
+}
+```
+
+`/path/to/uv` is what `which uv` prints. Then restart your client.
+
+<details id="windows">
+<summary><strong>Windows</strong></summary>
+
+The bridge's SQLite driver needs CGO, which is off by default on Windows. Install a C compiler, for example through
+[MSYS2](https://www.msys2.org/) with its `ucrt64\bin` folder on your `PATH`
+([guide](https://code.visualstudio.com/docs/cpp/config-mingw)), then build with CGO on:
+
+```bash
+cd whatsapp-bridge
+go env -w CGO_ENABLED=1
+go build -o whatsapp-bridge.exe .
+```
+
+Without it the bridge stops with `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work`.
+
+</details>
 
 ### Moving over from lharries/whatsapp-mcp
 
-Keep your `whatsapp-bridge/store/` folder (it holds the login and your messages): either pull this repository into your existing clone (`git remote add maintained https://github.com/betoxf/whatsapp-mcp.git && git pull maintained main`) or copy `store/` into a new clone. Then build the bridge (step 2, no QR scan needed) and restart your MCP client.
+Keep your `whatsapp-bridge/store/` folder: it holds the login and your messages. Pull this repository into your
+existing clone, or copy `store/` into a new one:
 
-### Settings
+```bash
+git remote add maintained https://github.com/betoxf/whatsapp-mcp.git
+git pull maintained main
+```
+
+Then rebuild the bridge (step 1, no QR code needed) and restart your MCP client. On its first start the bridge brings
+the database up to date: it adds what is missing and rewrites stored times in UTC, after saving a copy as
+`whatsapp-bridge/store/messages-before-utc.db`. Delete that copy once everything looks right.
+
+## Quick start
+
+Ask your agent, in your own words:
+
+```text
+What did Sam say about the delivery this week?
+Summarize the Family group since Friday.
+Show me the last photo Ana sent and tell me what's in it.
+Send Sam "Saturday at 9 works, see you then".
+```
+
+Every message the agent reads comes with its ID, so it can open the conversation around it or download its photo. When
+it wants to send, your MCP client asks you first, unless you have told it not to.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `search_contacts` | Find people by name or phone number. |
+| `list_chats` | Chats with their last message, newest first or by name. |
+| `get_chat` | One chat by its JID. |
+| `get_direct_chat_by_contact` | The one-to-one chat with a phone number. |
+| `get_contact_chats` | Every chat, group or direct, that a person is in. |
+| `list_messages` | Messages by chat, sender, words in them, or time (`after` and `before` take ISO-8601; a time with no zone is your computer's). Optionally with the messages around each one. |
+| `get_message_context` | The messages before and after one message. |
+| `get_last_interaction` | The latest message with a person. |
+| `download_media` | Saves a message's photo, video, audio, sticker or document, and returns its path. |
+| `send_message` | Sends text to a phone number or a group JID. |
+| `send_file` | Sends an image, video, document or raw audio from the outbox. |
+| `send_audio_message` | Sends audio from the outbox as a voice message, converting it with ffmpeg when it isn't Ogg Opus. |
+
+To send a file, the agent copies it into `whatsapp-bridge/outbox/` first. Anything else is refused, unless you allow
+more folders with `WHATSAPP_MEDIA_ROOTS`.
+
+## Settings
+
+Set these for the MCP server in your client's config (`"env": { "WHATSAPP_READ_ONLY": "1" }`). The bridge it starts
+uses the same values.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `WHATSAPP_MEDIA_ROOTS` | `whatsapp-bridge/outbox` | Folders files may be sent from, as a PATH-style list (`:` on macOS/Linux, `;` on Windows). By default the agent copies a file into the outbox, then sends it. |
-| `WHATSAPP_READ_ONLY` | off | `1` refuses every send: the agent can only read and search. |
-| `WHATSAPP_ALLOWED_RECIPIENTS` | anyone | Comma-separated phone numbers or JIDs; sends to anyone else are refused. |
-| `WHATSAPP_BRIDGE_PORT` | `8080` | Port of the bridge's local API. Set the same value for the bridge and the MCP server. |
-| `WHATSAPP_BRIDGE_TOKEN` | the random token in `whatsapp-bridge/store/.bridge-token` | API token, if the bridge and MCP server do not share a checkout. Set the same value for both. |
+| `WHATSAPP_READ_ONLY` | off | `1` refuses every send. The agent can only read and search. |
+| `WHATSAPP_ALLOWED_RECIPIENTS` | anyone | Comma-separated phone numbers or JIDs. Sends to anyone else are refused. |
+| `WHATSAPP_MEDIA_ROOTS` | `whatsapp-bridge/outbox` | Folders files may be sent from, as a PATH-style list (`:` on macOS and Linux, `;` on Windows). |
+| `WHATSAPP_BRIDGE_PORT` | `8080` | Port of the bridge's local API. |
+| `WHATSAPP_BRIDGE_TOKEN` | the token in `whatsapp-bridge/store/.bridge-token` | Only needed when the bridge and the MCP server don't share a folder. |
 
-Set them for the MCP server in your client's config (`"env": { "WHATSAPP_READ_ONLY": "1" }`); the bridge it starts inherits them.
+## How it works
 
-### Windows Compatibility
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/how-it-works-dark.png">
+    <img src="assets/readme/how-it-works-light.png" alt="Diagram: your MCP client talks to the MCP server (Python) over stdio. The MCP server asks the bridge (Go, whatsmeow) to send or download, through an API locked with a token to 127.0.0.1. The bridge is a linked device of your WhatsApp, end-to-end encrypted. The bridge writes messages to messages.db, which the MCP server reads, and sends files only from the outbox folder. Everything but WhatsApp itself is on your computer." width="880">
+  </picture>
+</p>
 
-If you're running this project on Windows, be aware that `go-sqlite3` requires **CGO to be enabled** in order to compile and work properly. By default, **CGO is disabled on Windows**, so you need to explicitly enable it and have a C compiler installed.
+The **bridge** (`whatsapp-bridge/`, Go) signs in to WhatsApp as one of your linked devices with
+[whatsmeow](https://github.com/tulir/whatsmeow), the same way WhatsApp Web does. It saves every message it receives,
+from history and as it arrives, plus the ones it sends, to a SQLite database in `whatsapp-bridge/store/`. It also
+serves a small local API for sending and downloading.
 
-#### Steps to get it working:
+The **MCP server** (`whatsapp-mcp-server/`, Python) gives your agent the tools. Reading and searching go straight to
+the database; sending and downloading go through the bridge. Your messages reach the model only when the agent calls a
+tool that reads them.
 
-1. **Install a C compiler**  
-   We recommend using [MSYS2](https://www.msys2.org/) to install a C compiler for Windows. After installing MSYS2, make sure to add the `ucrt64\bin` folder to your `PATH`.  
-   → A step-by-step guide is available [here](https://code.visualstudio.com/docs/cpp/config-mingw).
-
-2. **Enable CGO and run the app**
-
-   ```bash
-   cd whatsapp-bridge
-   go env -w CGO_ENABLED=1
-   go build -o whatsapp-bridge . && ./whatsapp-bridge
-   ```
-
-Without this setup, you'll likely run into errors like:
-
-> `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
+| Path | What it holds |
+| --- | --- |
+| `whatsapp-bridge/main.go` | Connecting, the local API, sending and downloading. |
+| `whatsapp-bridge/store.go` | How messages are saved: edits, deletes, history, UTC times, database upgrades. |
+| `whatsapp-bridge/security.go` | The token, the outbox check, recipient limits and safe file names. |
+| `whatsapp-mcp-server/main.py` | The MCP tools. |
+| `whatsapp-mcp-server/whatsapp.py` | The database queries and the calls to the bridge. |
+| `whatsapp-mcp-server/bridge.py` | Starting, checking and stopping the bridge. |
+| `whatsapp-bridge/store/` | Your login, your messages, downloads and the bridge's log. Private; never commit or share it. |
 
 ## Security
 
-- **The API only answers this computer's MCP server.** The bridge listens on `127.0.0.1`, and every call needs the token from `whatsapp-bridge/store/.bridge-token` (created on first start, readable only by you), a localhost `Host` header and, with a body, JSON. A web page you visit cannot drive it, and DNS rebinding is refused. The MCP server calls `127.0.0.1` (not `localhost`, which may try `::1` first, where another program could listen) and checks `/api/health` before trusting the port.
-- **Downloaded file names are cleaned.** A sender chooses a document's name; it is reduced to one plain file name (no folders, no invisible right-to-left characters) and prefixed with the message ID, so a file named `../../.zshrc` cannot be written outside `store/`.
-- **Files are only sent from the outbox** (`whatsapp-bridge/outbox`, or `WHATSAPP_MEDIA_ROOTS`). The bridge opens the file first and checks where the opened file really is, so links, hard links, other letter case or swapping a file mid-check do not get around it, and nothing inside `store/` is ever sent. Voice messages are converted by the bridge after that check, and ffmpeg may only read audio and video formats (no playlists that name other files).
-- **Recipients:** Status (`status@broadcast`), broadcast lists, channels and bots are refused. `WHATSAPP_READ_ONLY` and `WHATSAPP_ALLOWED_RECIPIENTS` narrow it further.
-- **Message text cannot fake transcript lines**: line breaks inside a message are shown as `\n`.
-- **`store/` is private**: the folder and every file in it are made readable only by you on each start. Message text is not written to `bridge.log`. `store/` is in `.gitignore`; never commit or share it.
+- **Only this computer can use the API.** The bridge listens on `127.0.0.1` and every call needs the token in
+  `whatsapp-bridge/store/.bridge-token` (made on first start, readable only by you), a localhost `Host` header and, with
+  a body, JSON. A web page you visit can't drive it, and DNS rebinding is refused. The MCP server checks
+  `/api/health` before it trusts the port.
+- **Files only leave from the outbox.** The bridge opens the file first and checks where the opened file really is, so
+  links, hard links, other letter case or swapping the file mid-check don't get around it, and nothing in `store/` is
+  ever sent. Voice conversion runs after that check, and ffmpeg may only read audio and video formats.
+- **Downloaded names are cleaned.** A sender chooses a document's name; it becomes one plain file name, starting with
+  the message ID, so `../../.zshrc` can't be written outside `store/`.
+- **No impersonated edits.** An edit or delete only changes a stored message when it comes from that message's author.
+- **Message text can't fake a transcript.** Line breaks inside a message are shown as `\n`.
+- **`store/` is private.** The folder and its files are made readable only by you on every start, and message text is
+  never written to the log.
 
-Found a vulnerability? Please report it privately through GitHub's *Report a vulnerability* button on this repository (see [SECURITY.md](SECURITY.md)), not in a public issue.
-
-## Architecture Overview
-
-This application consists of two main components:
-
-1. **Go WhatsApp Bridge** (`whatsapp-bridge/`): A Go application that connects to WhatsApp's web API, handles authentication via QR code, and stores message history in SQLite. It serves as the bridge between WhatsApp and the MCP server.
-
-2. **Python MCP Server** (`whatsapp-mcp-server/`): A Python server implementing the Model Context Protocol (MCP), which provides standardized tools for Claude to interact with WhatsApp data and send/receive messages.
-
-### Data Storage
-
-- All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
-- The database maintains tables for chats and messages
-- Messages are indexed for efficient searching and retrieval
-
-## Usage
-
-Once connected, you can interact with your WhatsApp contacts through Claude, leveraging Claude's AI capabilities in your WhatsApp conversations.
-
-### MCP Tools
-
-Claude can access the following tools to interact with WhatsApp:
-
-- **search_contacts**: Search for contacts by name or phone number
-- **list_messages**: Retrieve messages with optional filters and context (`after`/`before` take ISO-8601 times; a time with no zone is your computer's local time)
-- **list_chats**: List available chats with metadata
-- **get_chat**: Get information about a specific chat
-- **get_direct_chat_by_contact**: Find a direct chat with a specific contact
-- **get_contact_chats**: List all chats involving a specific contact
-- **get_last_interaction**: Get the most recent message with a contact
-- **get_message_context**: Retrieve context around a specific message
-- **send_message**: Send a WhatsApp message to a specified phone number or group JID
-- **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
-- **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
-- **download_media**: Download media from a WhatsApp message and get the local file path
-
-### What is stored
-
-Messages you send through the MCP are stored too. Edits and deletes are applied when the message's own author makes them; a deleted message stays in the conversation as "(deleted)" without its text. Times are stored in UTC and shown in your computer's time zone.
-
-Updating from an older version rewrites stored times to UTC once. Before it does, the bridge copies the database to `whatsapp-bridge/store/messages-before-utc.db`; delete that copy once everything looks right.
-
-### Media Handling Features
-
-The MCP server supports both sending and receiving various media types:
-
-#### Media Sending
-
-You can send various media types to your WhatsApp contacts:
-
-- **Images, Videos, Documents**: Use the `send_file` tool to share any supported media type.
-- **Voice Messages**: Use the `send_audio_message` tool to send audio files as playable WhatsApp voice messages.
-  - For optimal compatibility, audio files should be in `.ogg` Opus format.
-  - With FFmpeg installed, the system will automatically convert other audio formats (MP3, WAV, etc.) to the required format.
-  - Without FFmpeg, you can still send raw audio files using the `send_file` tool, but they won't appear as playable voice messages.
-
-#### Media Downloading
-
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
-
-## Technical Details
-
-1. Claude sends requests to the Python MCP server
-2. The MCP server queries the Go bridge for WhatsApp data or directly to the SQLite database
-3. The Go accesses the WhatsApp API and keeps the SQLite database up to date
-4. Data flows back through the chain to Claude
-5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
+Found a vulnerability? Report it privately with GitHub's **Report a vulnerability** button (see
+[SECURITY.md](SECURITY.md)), not in a public issue.
 
 ## Troubleshooting
 
-- If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
-- The MCP server starts the bridge itself; its output is in `whatsapp-bridge/store/bridge.log`. If a tool says WhatsApp is not linked, run `./whatsapp-bridge` by hand once and scan the QR code.
-- `Missing or wrong token` (401): the bridge and the MCP server read different tokens. Restart your MCP client after updating, or set the same `WHATSAPP_BRIDGE_TOKEN` for both.
-- `Another program is using port 8080`: something else listens there (or an older bridge without `/api/health` is still running: stop it). Set `WHATSAPP_BRIDGE_PORT` to a free port.
-- `refusing to send …: copy it into …/outbox first`: put the file in `whatsapp-bridge/outbox`, or add its folder to `WHATSAPP_MEDIA_ROOTS`.
+<details>
+<summary><strong>A tool says WhatsApp is not linked</strong></summary>
 
-### Authentication Issues
+WhatsApp logged the bridge out, or it was never linked. Run `./whatsapp-bridge` from `whatsapp-bridge/` and scan the
+QR code again. The bridge's output is in `whatsapp-bridge/store/bridge.log`.
 
-- **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
-- **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
-- **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
-- **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.
-- **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
+</details>
 
-For additional Claude Desktop integration troubleshooting, see the [MCP documentation](https://modelcontextprotocol.io/quickstart/server#claude-for-desktop-integration-issues). The documentation includes helpful tips for checking logs and resolving common issues.
+<details>
+<summary><strong><code>Missing or wrong token</code> (401)</strong></summary>
+
+The bridge and the MCP server read different tokens. Restart your MCP client after updating, or set the same
+`WHATSAPP_BRIDGE_TOKEN` for both.
+
+</details>
+
+<details>
+<summary><strong><code>Another program is using port 8080</code></strong></summary>
+
+Something else listens there, or an older bridge without `/api/health` is still running: stop it. Or set
+`WHATSAPP_BRIDGE_PORT` to a free port.
+
+</details>
+
+<details>
+<summary><strong><code>refusing to send …: copy it into …/outbox first</code></strong></summary>
+
+Put the file in `whatsapp-bridge/outbox/`, or add its folder to `WHATSAPP_MEDIA_ROOTS`.
+
+</details>
+
+<details>
+<summary><strong>No messages, or old media won't download</strong></summary>
+
+Right after linking, history can take a few minutes to arrive. WhatsApp keeps media on its servers for a limited time,
+so photos from long ago may no longer download. If the database gets out of sync, stop the bridge, delete
+`store/messages.db` and `store/whatsapp.db`, and link again.
+
+</details>
+
+<details>
+<summary><strong>Too many linked devices</strong></summary>
+
+WhatsApp limits linked devices. Remove one on your phone under **Settings > Linked Devices**, then link again.
+
+</details>
+
+## FAQ
+
+**Is this an official WhatsApp API?**
+No. It uses your personal account as a linked device, like WhatsApp Web, through whatsmeow. It isn't the WhatsApp
+Business API, and automated use can break WhatsApp's terms, so use it for your own account and your own messages.
+
+**Where do my messages go?**
+Into `whatsapp-bridge/store/messages.db` on your computer. They reach a model only when your agent calls a tool that
+reads them, and then only what that tool returns.
+
+**Can the agent send without asking me?**
+Only if your MCP client lets it. Keep approval on for `send_message`, `send_file` and `send_audio_message`, or set
+`WHATSAPP_READ_ONLY=1`, or limit recipients with `WHATSAPP_ALLOWED_RECIPIENTS`.
+
+**Does it see messages from before I linked it?**
+It sees what WhatsApp shares with a new linked device, usually recent history, and everything from then on.
+
+**Why do some senders show as a long number?**
+WhatsApp now hides some phone numbers behind private IDs. Matching those to names is next on the
+[roadmap](ROADMAP.md).
+
+**Why Go and Python?**
+whatsmeow, the most complete WhatsApp library, is Go. The MCP side is Python because it only reads a database and
+forwards a few calls; lists take milliseconds, so the time you wait is the model's.
+
+## Tests
+
+```bash
+cd whatsapp-bridge && go test ./...
+cd whatsapp-mcp-server && uv run python -m unittest discover -s tests
+```
+
+The README's pictures are drawn from `assets/readme/src/` with `assets/readme/src/render.sh`.
 
 ## Credits
 
-Created by [Luke Harries](https://github.com/lharries) as [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp), with fixes from its contributors. MIT licensed; see [LICENSE](LICENSE).
+Created by [Luke Harries](https://github.com/lharries) as [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp),
+with fixes from its contributors, and built on [whatsmeow](https://github.com/tulir/whatsmeow) by Tulir Asokan.
+
+This is an independent project. It is not affiliated with, endorsed by or sponsored by WhatsApp, Meta, Anthropic or
+any other company whose product it works with. WhatsApp and the other names here are trademarks of their owners, used
+only to say what this project works with.
+
+## License
+
+[MIT](LICENSE).
