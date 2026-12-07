@@ -84,6 +84,7 @@ func TestChatNamesFilledOnlyWhereMissing(t *testing.T) {
 		"1001@s.whatsapp.net": "My Sam", // a real name: kept
 		"120363@g.us":         "Team",   // a group: never touched
 		"1004@s.whatsapp.net": "1004",   // no contact: stays a number
+		"888@lid":             "1001",   // named with another number by an older bridge
 	} {
 		if err := s.StoreChat(jid, name, at); err != nil {
 			t.Fatal(err)
@@ -93,6 +94,7 @@ func TestChatNamesFilledOnlyWhereMissing(t *testing.T) {
 		{"777@lid", "1001", "Sam Rivera", sourceContact},
 		{"1001@s.whatsapp.net", "1001", "Sam Rivera", sourceContact},
 		{"1003@s.whatsapp.net", "1003", "Ana", sourcePush},
+		{"888@lid", "", "Leo", sourceContact},
 		{"120363@g.us", "", "Not a group name", sourceContact},
 	})
 	if err != nil {
@@ -108,7 +110,7 @@ func TestChatNamesFilledOnlyWhereMissing(t *testing.T) {
 	rows.Close()
 	want := map[string]string{
 		"777@lid": "Sam Rivera", "1003@s.whatsapp.net": "~Ana", "1001@s.whatsapp.net": "My Sam",
-		"120363@g.us": "Team", "1004@s.whatsapp.net": "1004",
+		"120363@g.us": "Team", "1004@s.whatsapp.net": "1004", "888@lid": "Leo",
 	}
 	for j, n := range want {
 		if got[j] != n {
@@ -127,7 +129,7 @@ func TestChatNamesFilledOnlyWhereMissing(t *testing.T) {
 }
 
 func TestNeedsName(t *testing.T) {
-	for name, want := range map[string]bool{"": true, "777": true, "~Sam": true, "Sam": false} {
+	for name, want := range map[string]bool{"": true, "777": true, "1001": true, "~Sam": true, "Sam": false, "Sam 2": false} {
 		if got := needsName(name, lid("777")); got != want {
 			t.Errorf("needsName(%q) = %v", name, got)
 		}

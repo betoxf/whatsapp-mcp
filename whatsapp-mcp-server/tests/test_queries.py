@@ -189,6 +189,13 @@ class ContactNameTests(CurrentSchemaTests):
         self.assertEqual(found[-1].name, "~Alice fan")
         self.assertEqual(whatsapp.search_contacts("bob")[0].name, "~Bob")
 
+    def test_search_by_phone_finds_the_private_id_chat(self):
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.execute("INSERT INTO chats VALUES ('777@lid', 'Alice Smith', NULL)")
+        conn.commit()
+        conn.close()
+        self.assertIn("777@lid", [c.jid for c in whatsapp.search_contacts("111")])
+
     def test_old_database_without_contacts(self):
         conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
         conn.execute("DROP TABLE contacts")

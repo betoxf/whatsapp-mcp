@@ -493,14 +493,14 @@ def search_contacts(query: str) -> List[Contact]:
             cursor.execute(f"""
                 SELECT jid, name, phone FROM (
                 SELECT c.jid, c.name, k.phone FROM chats c LEFT JOIN contacts k ON k.jid = c.jid
-                WHERE {match} AND c.jid NOT LIKE '%@g.us'
+                WHERE ({match} OR k.phone LIKE ? ESCAPE '\\') AND c.jid NOT LIKE '%@g.us'
                 UNION ALL
                 SELECT c.jid, CASE c.source WHEN 'push' THEN '~' || c.name ELSE c.name END, c.phone
                 FROM contacts c
                 WHERE ({match} OR c.phone LIKE ? ESCAPE '\\') AND c.jid NOT IN (SELECT jid FROM chats))
                 ORDER BY name LIKE '~%', name, jid
                 LIMIT 50
-            """, (search_pattern, search_pattern, search_pattern, search_pattern, search_pattern))
+            """, (search_pattern,) * 6)
         else:
             cursor.execute(f"""
                 SELECT c.jid, c.name, NULL FROM chats c

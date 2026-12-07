@@ -152,7 +152,7 @@ func (store *MessageStore) ReplaceContacts(rows []contactRow) error {
 				SELECT CASE source WHEN 'push' THEN '~' || name ELSE name END FROM contacts WHERE contacts.jid = chats.jid)
 			WHERE jid NOT LIKE '%@g.us'
 			  AND EXISTS (SELECT 1 FROM contacts WHERE contacts.jid = chats.jid)
-			  AND (name IS NULL OR name = '' OR name = substr(jid, 1, instr(jid, '@') - 1) OR name LIKE '~%')`)
+			  AND (name IS NULL OR name NOT GLOB '*[^0-9]*' OR name LIKE '~%')`)
 		return err
 	})
 }
@@ -218,6 +218,10 @@ func syncContacts(client *whatsmeow.Client, store *MessageStore) error {
 			pnForLID[user] = pn.User
 		}
 	}
+	// Right after linking the phone has not sent its contacts yet: keep what we have
+	if len(all) == 0 {
+		return nil
+	}
 	return store.ReplaceContacts(buildContactRows(all, pnForLID))
 }
 
@@ -249,6 +253,8 @@ func (s *contactSyncer) Kick() {
 
 // needsName is true when a direct chat has no real name yet: none, its own
 // number, or a push name a better name may replace.
+// A name that is only digits is a number shown in place of a name: the chat's
+// own, or (from older bridges) the sender's
 func needsName(name string, jid types.JID) bool {
-	return name == "" || name == jid.User || strings.HasPrefix(name, "~")
+	return strings.Trim(name, "0123456789") == "" || strings.HasPrefix(name, "~")
 }

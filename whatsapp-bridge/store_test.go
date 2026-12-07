@@ -236,6 +236,9 @@ func TestMigrationFromAnOlderDatabase(t *testing.T) {
 		if version != 3 {
 			t.Fatalf("user_version = %d", version)
 		}
+		if _, err := s.db.Exec("SELECT jid, phone, name, source FROM contacts"); err != nil {
+			t.Fatalf("contacts table: %v", err)
+		}
 		got := map[string]string{}
 		rows, _ := s.db.Query("SELECT id, timestamp || '' FROM messages")
 		for rows.Next() {
