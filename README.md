@@ -1,63 +1,64 @@
 # WhatsApp MCP Server
 
-This is a Model Context Protocol (MCP) server for WhatsApp.
+A Model Context Protocol (MCP) server for your personal WhatsApp: search and read your messages (including images, videos, documents and audio), search your contacts, and send messages and files to people or groups.
 
-With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
-
-It connects to your **personal WhatsApp account** directly via the Whatsapp web multidevice API (using the [whatsmeow](https://github.com/tulir/whatsmeow) library). All your messages are stored locally in a SQLite database and only sent to an LLM (such as Claude) when the agent accesses them through tools (which you control).
-
-Here's an example of what you can do when it's connected to Claude.
+It connects to your **personal WhatsApp account** as a linked device through the WhatsApp Web multi-device API (the [whatsmeow](https://github.com/tulir/whatsmeow) library). Your messages are stored in a local SQLite database and only reach an LLM (such as Claude) when the agent reads them through a tool.
 
 ![WhatsApp MCP](./example-use.png)
 
-> To get updates on this and other projects I work on [enter your email here](https://docs.google.com/forms/d/1rTF9wMBTN0vPfzWuQa2BjfGKdKIpTbyeKxhPMcEzgyI/preview)
+## Why this version
 
-> *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
+This is a maintained continuation of [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) by Luke Harries, which has had no merges since July 2025 while WhatsApp kept changing. It keeps the same layout, tools and database, so an existing install moves over without a new QR scan. Fixed so far:
+
+- **Connects again.** whatsmeow is updated; the old version is refused by WhatsApp with `Client outdated (405)`.
+- **Media downloads work.** Every download failed with 403 because the signed part of the media URL was dropped.
+- **Captions are kept.** A photo, video or document sent with words now has those words as its message text, also for history sync.
+- **The bridge starts by itself.** The MCP server starts the bridge when a tool needs it and stops it when the server exits.
+- **`list_chats(include_last_message=False)`** no longer fails.
+- **Security** (below): the API needs a token and only listens on this computer, downloaded file names cannot escape the store folder, and files are only sent from your user folders.
+
+Issues and pull requests are welcome; small, focused PRs are the easiest to review.
+
+> *Caution:* like most MCP servers that read private data and can send messages, this one is exposed to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): a prompt injection in a message could try to make the agent send your data somewhere. The limits below make that harder, not impossible. Keep your MCP client asking before tools that send.
 
 ## Installation
 
 ### Prerequisites
 
-- Go
-- Python 3.6+
-- Anthropic Claude Desktop app (or Cursor)
-- UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
-- FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
+- Go 1.26 or newer
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/) (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
+- Claude Desktop, Claude Code, Cursor or another MCP client
+- FFmpeg (_optional_), only to send audio as playable voice messages. Without it, `send_file` still sends raw audio.
 
 ### Steps
 
 1. **Clone this repository**
 
    ```bash
-   git clone https://github.com/lharries/whatsapp-mcp.git
+   git clone https://github.com/betoxf/whatsapp-mcp.git
    cd whatsapp-mcp
    ```
 
-2. **Run the WhatsApp bridge**
-
-   Navigate to the whatsapp-bridge directory and run the Go application:
+2. **Build the bridge and link your phone once**
 
    ```bash
    cd whatsapp-bridge
-   go run main.go
+   go build -o whatsapp-bridge .
+   ./whatsapp-bridge
    ```
 
-   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+   Scan the QR code with WhatsApp on your phone (Settings > Linked Devices). Once it says it is connected, stop it with Ctrl+C. From now on the MCP server starts the bridge when it needs it. You may need to scan again after about 20 days without use.
 
-   After approximately 20 days, you will might need to re-authenticate.
-
-3. **Connect to the MCP server**
-
-   Copy the below json with the appropriate {{PATH}} values:
+3. **Add the MCP server to your client**
 
    ```json
    {
      "mcpServers": {
        "whatsapp": {
-         "command": "{{PATH_TO_UV}}", // Run `which uv` and place the output here
+         "command": "{{PATH_TO_UV}}",
          "args": [
            "--directory",
-           "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server", // cd into the repo, run `pwd` and enter the output here + "/whatsapp-mcp-server"
+           "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server",
            "run",
            "main.py"
          ]
@@ -66,23 +67,20 @@ Here's an example of what you can do when it's connected to Claude.
    }
    ```
 
-   For **Claude**, save this as `claude_desktop_config.json` in your Claude Desktop configuration directory at:
+   `{{PATH_TO_UV}}` is the output of `which uv`. For Claude Desktop the file is `~/Library/Application Support/Claude/claude_desktop_config.json`; for Cursor, `~/.cursor/mcp.json`.
 
-   ```
-   ~/Library/Application Support/Claude/claude_desktop_config.json
-   ```
+4. **Restart your MCP client.**
 
-   For **Cursor**, save this as `mcp.json` in your Cursor configuration directory at:
+### Moving over from lharries/whatsapp-mcp
 
-   ```
-   ~/.cursor/mcp.json
-   ```
+Keep your `whatsapp-bridge/store/` folder (it holds the login and your messages): either pull this repository into your existing clone (`git remote add maintained https://github.com/betoxf/whatsapp-mcp.git && git pull maintained main`) or copy `store/` into a new clone. Then build the bridge (step 2, no QR scan needed) and restart your MCP client.
 
-4. **Restart Claude Desktop / Cursor**
+### Settings
 
-   Open Claude Desktop and you should now see WhatsApp as an available integration.
-
-   Or restart Cursor.
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `WHATSAPP_MEDIA_ROOTS` | Downloads, Desktop, Documents, Pictures, Movies, Videos, Music and the temporary folders | Folders files may be sent from, as a PATH-style list (`:` on macOS/Linux, `;` on Windows). |
+| `WHATSAPP_BRIDGE_TOKEN` | the random token in `whatsapp-bridge/store/.bridge-token` | API token, if the bridge and MCP server do not share a checkout. Set the same value for both. |
 
 ### Windows Compatibility
 
@@ -99,12 +97,21 @@ If you're running this project on Windows, be aware that `go-sqlite3` requires *
    ```bash
    cd whatsapp-bridge
    go env -w CGO_ENABLED=1
-   go run main.go
+   go build -o whatsapp-bridge . && ./whatsapp-bridge
    ```
 
 Without this setup, you'll likely run into errors like:
 
 > `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
+
+## Security
+
+- **The API only answers this computer's MCP server.** The bridge listens on `127.0.0.1:8080`, and every call needs the token from `whatsapp-bridge/store/.bridge-token` (created on first start, readable only by you), a JSON body and a localhost `Host` header. A web page you visit cannot drive it, and DNS rebinding is refused.
+- **Downloaded file names are cleaned.** A sender chooses a document's name; it is reduced to one plain file name and prefixed with the message ID, so a file named `../../.zshrc` cannot be written outside `store/`.
+- **Files are only sent from your user folders** (see `WHATSAPP_MEDIA_ROOTS`), never from the bridge's own `store/`, and links are resolved before the check. This keeps a prompt injection from sending, say, `~/.ssh` or your WhatsApp login.
+- **`store/` is private** (0700): it holds your WhatsApp login and every message. It is in `.gitignore`; never commit or share it.
+
+Found a vulnerability? Please report it privately through GitHub's *Report a vulnerability* button on this repository (see [SECURITY.md](SECURITY.md)), not in a public issue.
 
 ## Architecture Overview
 
@@ -170,7 +177,8 @@ By default, just the metadata of the media is stored in the local database. The 
 ## Troubleshooting
 
 - If you encounter permission issues when running uv, you may need to add it to your PATH or use the full path to the executable.
-- Make sure both the Go application and the Python server are running for the integration to work properly.
+- The MCP server starts the bridge itself; its output is in `whatsapp-bridge/store/bridge.log`. If a tool says WhatsApp is not linked, run `./whatsapp-bridge` by hand once and scan the QR code.
+- `Missing or wrong token` (401): the bridge and the MCP server read different tokens. Restart your MCP client after updating, or set the same `WHATSAPP_BRIDGE_TOKEN` for both.
 
 ### Authentication Issues
 
@@ -181,3 +189,7 @@ By default, just the metadata of the media is stored in the local database. The 
 - **WhatsApp Out of Sync**: If your WhatsApp messages get out of sync with the bridge, delete both database files (`whatsapp-bridge/store/messages.db` and `whatsapp-bridge/store/whatsapp.db`) and restart the bridge to re-authenticate.
 
 For additional Claude Desktop integration troubleshooting, see the [MCP documentation](https://modelcontextprotocol.io/quickstart/server#claude-for-desktop-integration-issues). The documentation includes helpful tips for checking logs and resolving common issues.
+
+## Credits
+
+Created by [Luke Harries](https://github.com/lharries) as [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp), with fixes from its contributors. MIT licensed; see [LICENSE](LICENSE).
