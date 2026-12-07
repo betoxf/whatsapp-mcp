@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -210,10 +211,15 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	Voice     bool   `json:"voice,omitempty"` // send audio as a voice message
 }
 
+// exitNotLinked is the exit code when WhatsApp is not linked (or was logged
+// out); the MCP server turns it into a "scan the QR code" message.
+const exitNotLinked = 3
+
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, voice bool) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -239,22 +245,28 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 	}
 
+	if err := checkRecipient(recipientJID.User, recipientJID.Server); err != nil {
+		return false, err.Error()
+	}
+
 	msg := &waProto.Message{}
 
 	// Check if we have media to send
 	if mediaPath != "" {
 		// Read media file, only from the allowed folders
-		sendPath, err := checkSendPath(mediaPath)
+		mediaData, err := openSendFile(mediaPath)
 		if err != nil {
 			return false, err.Error()
 		}
-		mediaData, err := os.ReadFile(sendPath)
-		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
-		}
 
 		// Determine media type and mime type based on file extension
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
+		fileExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(mediaPath), "."))
+		if voice && fileExt != "ogg" {
+			if mediaData, err = convertToVoice(mediaData); err != nil {
+				return false, err.Error()
+			}
+			fileExt = "ogg"
+		}
 		var mediaType whatsmeow.MediaType
 		var mimeType string
 
@@ -293,7 +305,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			mimeType = mime.TypeByExtension(filepath.Ext(mediaPath))
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
 		}
 
 		// Upload media to WhatsApp servers
@@ -301,8 +316,6 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
-
-		fmt.Println("Media uploaded", resp)
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -360,7 +373,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(filepath.Base(mediaPath)),
+				FileName:      proto.String(filepath.Base(mediaPath)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -477,9 +491,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 		// Log based on message type
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s %s: [%s]\n", timestamp, direction, sender, mediaType)
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s %s: text (%d characters)\n", timestamp, direction, sender, len(content))
 		}
 	}
 }
@@ -697,6 +711,18 @@ func extractDirectPathFromURL(url string) string {
 
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token string) {
+	// Lets the MCP server check it is talking to this bridge, and whether
+	// WhatsApp is connected
+	http.HandleFunc("/api/health", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"ok":        true,
+			"pid":       os.Getpid(),
+			"connected": client.IsConnected(),
+			"logged_in": client.IsLoggedIn(),
+		})
+	}))
+
 	// Handler for sending messages
 	http.HandleFunc("/api/send", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -723,11 +749,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
-
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
-		fmt.Println("Message sent", success, message)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Voice)
+		fmt.Println("Send request finished, success:", success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -798,9 +822,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
+	server := &http.Server{
+		Addr:              serverAddr,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := server.ListenAndServe(); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
@@ -820,7 +852,21 @@ func main() {
 		return
 	}
 	// The store holds the login and every message: keep it private
-	os.Chmod(storeDir, 0700)
+	if err := makePrivate(storeDir); err != nil {
+		logger.Errorf("Failed to make the store folder private: %v", err)
+		return
+	}
+	if err := os.MkdirAll(outboxDir, 0700); err != nil {
+		logger.Errorf("Failed to create the outbox folder: %v", err)
+		return
+	}
+	port := 8080
+	if p := os.Getenv("WHATSAPP_BRIDGE_PORT"); p != "" {
+		if _, err := fmt.Sscanf(p, "%d", &port); err != nil || port < 1 || port > 65535 {
+			logger.Errorf("WHATSAPP_BRIDGE_PORT must be a port number, got %q", p)
+			return
+		}
+	}
 
 	apiToken, err := loadOrCreateToken()
 	if err != nil {
@@ -877,7 +923,10 @@ func main() {
 			logger.Infof("Connected to WhatsApp")
 
 		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
+			// Stop rather than answer from a stale database; the MCP server
+			// tells the user to link again
+			logger.Errorf("WhatsApp logged this device out. Run the bridge by hand and scan the QR code to link it again.")
+			os.Exit(exitNotLinked)
 		}
 	})
 
@@ -886,6 +935,11 @@ func main() {
 
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
+		// Started by the MCP server with no one to scan a code: say so and stop
+		if os.Getenv("WHATSAPP_BRIDGE_NO_QR") == "1" {
+			fmt.Fprintln(os.Stderr, "WhatsApp is not linked. Run the bridge by hand once and scan the QR code.")
+			os.Exit(exitNotLinked)
+		}
 		// No ID stored, this is a new client, need to pair with phone
 		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
@@ -934,7 +988,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080, apiToken)
+	startRESTServer(client, messageStore, port, apiToken)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1248,6 +1302,9 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 		for _, segLen := range segmentTable {
 			pageSize += int(segLen)
 		}
+		if i+pageSize > len(data) {
+			break // truncated page
+		}
 
 		// Check if we're looking at an OpusHead packet (should be in first few pages)
 		if !foundOpusHead && pageSeqNum <= 1 {
@@ -1258,10 +1315,12 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 				// Found OpusHead, extract sample rate and pre-skip
 				// OpusHead format: Magic(8) + Version(1) + Channels(1) + PreSkip(2) + SampleRate(4) + ...
 				headPos += 8 // Skip "OpusHead" marker
-				// PreSkip is 2 bytes at offset 10
-				if headPos+12 <= len(pageData) {
-					preSkip = binary.LittleEndian.Uint16(pageData[headPos+10 : headPos+12])
-					sampleRate = binary.LittleEndian.Uint32(pageData[headPos+12 : headPos+16])
+				// Version(1) Channels(1) PreSkip(2) InputSampleRate(4)
+				if headPos+8 <= len(pageData) {
+					preSkip = binary.LittleEndian.Uint16(pageData[headPos+2 : headPos+4])
+					// Opus granule positions always count 48 kHz samples; the
+					// header's rate is only the original input's
+					sampleRate = 48000
 					foundOpusHead = true
 					fmt.Printf("Found OpusHead: sampleRate=%d, preSkip=%d\n", sampleRate, preSkip)
 				}
@@ -1284,7 +1343,11 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	// Calculate duration based on granule position
 	if lastGranule > 0 {
 		// Formula for duration: (lastGranule - preSkip) / sampleRate
-		durationSeconds := float64(lastGranule-uint64(preSkip)) / float64(sampleRate)
+		samples := lastGranule
+		if samples > uint64(preSkip) {
+			samples -= uint64(preSkip)
+		}
+		durationSeconds := float64(samples) / float64(sampleRate)
 		duration = uint32(math.Ceil(durationSeconds))
 		fmt.Printf("Calculated Opus duration from granule: %f seconds (lastGranule=%d)\n",
 			durationSeconds, lastGranule)
