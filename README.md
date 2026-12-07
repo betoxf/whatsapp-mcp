@@ -144,7 +144,7 @@ Once connected, you can interact with your WhatsApp contacts through Claude, lev
 Claude can access the following tools to interact with WhatsApp:
 
 - **search_contacts**: Search for contacts by name or phone number
-- **list_messages**: Retrieve messages with optional filters and context
+- **list_messages**: Retrieve messages with optional filters and context (`after`/`before` take ISO-8601 times; a time with no zone is your computer's local time)
 - **list_chats**: List available chats with metadata
 - **get_chat**: Get information about a specific chat
 - **get_direct_chat_by_contact**: Find a direct chat with a specific contact
@@ -155,6 +155,12 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the local file path
+
+### What is stored
+
+Messages you send through the MCP are stored too. Edits and deletes are applied when the message's own author makes them; a deleted message stays in the conversation as "(deleted)" without its text. Times are stored in UTC and shown in your computer's time zone.
+
+Updating from an older version rewrites stored times to UTC once. Before it does, the bridge copies the database to `whatsapp-bridge/store/messages-before-utc.db`; delete that copy once everything looks right.
 
 ### Media Handling Features
 
