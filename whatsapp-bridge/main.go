@@ -42,89 +42,6 @@ type Message struct {
 	Filename  string
 }
 
-// Database handler for storing message history
-type MessageStore struct {
-	db *sql.DB
-}
-
-// Initialize message store
-func NewMessageStore() (*MessageStore, error) {
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll(storeDir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create store directory: %v", err)
-	}
-
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
-	if err != nil {
-		return nil, fmt.Errorf("failed to open message database: %v", err)
-	}
-
-	// Create tables if they don't exist
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS chats (
-			jid TEXT PRIMARY KEY,
-			name TEXT,
-			last_message_time TIMESTAMP
-		);
-		
-		CREATE TABLE IF NOT EXISTS messages (
-			id TEXT,
-			chat_jid TEXT,
-			sender TEXT,
-			content TEXT,
-			timestamp TIMESTAMP,
-			is_from_me BOOLEAN,
-			media_type TEXT,
-			filename TEXT,
-			url TEXT,
-			media_key BLOB,
-			file_sha256 BLOB,
-			file_enc_sha256 BLOB,
-			file_length INTEGER,
-			PRIMARY KEY (id, chat_jid),
-			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
-		);
-	`)
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to create tables: %v", err)
-	}
-
-	return &MessageStore{db: db}, nil
-}
-
-// Close the database connection
-func (store *MessageStore) Close() error {
-	return store.db.Close()
-}
-
-// Store a chat in the database
-func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
-		jid, name, lastMessageTime,
-	)
-	return err
-}
-
-// Store a message in the database
-func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
-	// Only store if there's actual content or media
-	if content == "" && mediaType == "" {
-		return nil
-	}
-
-	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	)
-	return err
-}
-
 // Get messages from a chat
 func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, error) {
 	rows, err := store.db.Query(
@@ -197,6 +114,34 @@ func extractTextContent(msg *waProto.Message) string {
 		return extractTextContent(dwc.GetMessage())
 	}
 
+	// Messages with no text of their own, written out so they are not lost
+	if loc := msg.GetLocationMessage(); loc != nil {
+		return strings.TrimSpace(fmt.Sprintf("[location] %.6f,%.6f %s %s",
+			loc.GetDegreesLatitude(), loc.GetDegreesLongitude(), loc.GetName(), loc.GetAddress()))
+	} else if live := msg.GetLiveLocationMessage(); live != nil {
+		return strings.TrimSpace(fmt.Sprintf("[live location] %.6f,%.6f %s",
+			live.GetDegreesLatitude(), live.GetDegreesLongitude(), live.GetCaption()))
+	} else if contact := msg.GetContactMessage(); contact != nil {
+		return "[contact] " + contact.GetDisplayName()
+	} else if contacts := msg.GetContactsArrayMessage(); contacts != nil {
+		names := make([]string, 0, len(contacts.GetContacts()))
+		for _, c := range contacts.GetContacts() {
+			names = append(names, c.GetDisplayName())
+		}
+		return "[contacts] " + strings.Join(names, ", ")
+	}
+	for _, poll := range []*waProto.PollCreationMessage{
+		msg.GetPollCreationMessage(), msg.GetPollCreationMessageV2(), msg.GetPollCreationMessageV3(),
+	} {
+		if poll != nil {
+			options := make([]string, 0, len(poll.GetOptions()))
+			for _, o := range poll.GetOptions() {
+				options = append(options, o.GetOptionName())
+			}
+			return "[poll] " + poll.GetName() + ": " + strings.Join(options, " / ")
+		}
+	}
+
 	return ""
 }
 
@@ -204,6 +149,7 @@ func extractTextContent(msg *waProto.Message) string {
 type SendMessageResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
+	ID      string `json:"id,omitempty"` // the sent message's ID
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -219,9 +165,9 @@ type SendMessageRequest struct {
 const exitNotLinked = 3
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, voice bool) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, voice bool) (bool, string, string) {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", ""
 	}
 
 	// Create JID for recipient
@@ -235,7 +181,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
 		}
 	} else {
 		// Create JID from phone number
@@ -246,7 +192,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	if err := checkRecipient(recipientJID.User, recipientJID.Server); err != nil {
-		return false, err.Error()
+		return false, err.Error(), ""
 	}
 
 	msg := &waProto.Message{}
@@ -256,14 +202,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Read media file, only from the allowed folders
 		mediaData, err := openSendFile(mediaPath)
 		if err != nil {
-			return false, err.Error()
+			return false, err.Error(), ""
 		}
 
 		// Determine media type and mime type based on file extension
 		fileExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(mediaPath), "."))
 		if voice && fileExt != "ogg" {
 			if mediaData, err = convertToVoice(mediaData); err != nil {
-				return false, err.Error()
+				return false, err.Error(), ""
 			}
 			fileExt = "ogg"
 		}
@@ -314,7 +260,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), ""
 		}
 
 		// Create the appropriate message type based on media type
@@ -342,7 +288,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -390,13 +336,30 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	// WhatsApp does not echo our own sends back, so save it here or it would
+	// be missing from every chat
+	sent := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     recipientJID,
+				Sender:   client.Store.GetJID().ToNonAD(),
+				IsFromMe: true,
+				IsGroup:  recipientJID.Server == types.GroupServer,
+			},
+			ID:        resp.ID,
+			Timestamp: resp.Timestamp,
+		},
+		Message: msg,
+	}
+	storeEvent(client, messageStore, sent, nil, waLog.Noop)
+
+	return true, fmt.Sprintf("Message sent to %s", recipient), resp.ID
 }
 
 // Extract media info from a message
@@ -411,8 +374,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
-	// Check for video message
-	if vid := msg.GetVideoMessage(); vid != nil {
+	// Check for video message (a round video note is a video too)
+	vid := msg.GetVideoMessage()
+	if vid == nil {
+		vid = msg.GetPtvMessage()
+	}
+	if vid != nil {
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
 			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
@@ -421,6 +388,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
 			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+	}
+
+	// Check for sticker message
+	if st := msg.GetStickerMessage(); st != nil {
+		return "sticker", "sticker.webp",
+			st.GetURL(), st.GetMediaKey(), st.GetFileSHA256(), st.GetFileEncSHA256(), st.GetFileLength()
 	}
 
 	// Check for document message
@@ -436,66 +409,55 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
+// storeEvent saves what a message event changes: a new message, an edit or
+// a delete. Live messages, history sync and our own sends all go through here.
+func storeEvent(client *whatsmeow.Client, messageStore *MessageStore, evt *events.Message, conversation interface{}, logger waLog.Logger) bool {
+	change := eventChange(evt)
+	if change.Kind == changeNone {
+		return false
+	}
+	chatJID := change.Row.ChatJID
+	if change.Kind == changeStore {
+		// The chat row comes first: messages point to it
+		name := GetChatName(client, messageStore, evt.Info.Chat, chatJID, conversation, change.Row.Sender, logger)
+		if err := messageStore.StoreChat(chatJID, name, change.Row.Time); err != nil {
+			logger.Warnf("Failed to store chat %s: %v", chatJID, err)
+			return false
+		}
+	}
+	changed, err := messageStore.Apply(change)
+	if err != nil {
+		logger.Warnf("Failed to store message %s in %s: %v", change.Row.ID, chatJID, err)
+		return false
+	}
+	return changed
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
-	// Save message to database
-	chatJID := msg.Info.Chat.String()
-	sender := msg.Info.Sender.User
-
-	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
-	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
-
-	// Update chat in database with the message timestamp (keeps last message time updated)
-	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
-	if err != nil {
-		logger.Warnf("Failed to store chat: %v", err)
-	}
-
-	// Extract text content
-	content := extractTextContent(msg.Message)
-
-	// Extract media info
-	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
-
-	// Skip if there's no content and no media
-	if content == "" && mediaType == "" {
+	if !storeEvent(client, messageStore, msg, nil, logger) {
 		return
 	}
-
-	// Store message in database
-	err = messageStore.StoreMessage(
-		msg.Info.ID,
-		chatJID,
-		sender,
-		content,
-		msg.Info.Timestamp,
-		msg.Info.IsFromMe,
-		mediaType,
-		filename,
-		url,
-		mediaKey,
-		fileSHA256,
-		fileEncSHA256,
-		fileLength,
-	)
-
-	if err != nil {
-		logger.Warnf("Failed to store message: %v", err)
-	} else {
-		// Log message reception
-		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
-		direction := "←"
-		if msg.Info.IsFromMe {
-			direction = "→"
-		}
-
-		// Log based on message type
-		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s]\n", timestamp, direction, sender, mediaType)
-		} else if content != "" {
-			fmt.Printf("[%s] %s %s: text (%d characters)\n", timestamp, direction, sender, len(content))
-		}
+	// Log that a message arrived, never what it says
+	direction := "←"
+	if msg.Info.IsFromMe {
+		direction = "→"
 	}
+	fmt.Printf("[%s] %s %s: %s\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"), direction,
+		msg.Info.Sender.User, describeChange(eventChange(msg)))
+}
+
+func describeChange(c msgChange) string {
+	switch c.Kind {
+	case changeEdit:
+		return "edited a message"
+	case changeRevoke:
+		return "deleted a message"
+	}
+	if c.Row.MediaType != "" {
+		return "[" + c.Row.MediaType + "]"
+	}
+	return fmt.Sprintf("text (%d characters)", len(c.Row.Content))
 }
 
 // DownloadMediaRequest represents the request body for the download media API
@@ -652,7 +614,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
 	switch mediaType {
-	case "image":
+	case "image", "sticker":
 		waMediaType = whatsmeow.MediaImage
 	case "video":
 		waMediaType = whatsmeow.MediaVideo
@@ -750,7 +712,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Voice)
+		success, message, id := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.Voice)
 		fmt.Println("Send request finished, success:", success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -764,6 +726,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		json.NewEncoder(w).Encode(SendMessageResponse{
 			Success: success,
 			Message: message,
+			ID:      id,
 		})
 	}))
 
@@ -1093,128 +1056,24 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 
 	syncedCount := 0
 	for _, conversation := range historySync.Data.Conversations {
-		// Parse JID from the conversation
-		if conversation.ID == nil {
+		jid, err := types.ParseJID(conversation.GetID())
+		if err != nil || conversation.GetID() == "" {
+			logger.Warnf("Skipping a conversation with an unreadable JID: %v", err)
 			continue
 		}
-
-		chatJID := *conversation.ID
-
-		// Try to parse the JID
-		jid, err := types.ParseJID(chatJID)
-		if err != nil {
-			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
-			continue
-		}
-
-		// Get appropriate chat name by passing the history sync conversation directly
-		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
-
-		// Process messages
-		messages := conversation.Messages
-		if len(messages) > 0 {
-			// Update chat with latest message timestamp
-			latestMsg := messages[0]
-			if latestMsg == nil || latestMsg.Message == nil {
+		for _, msg := range conversation.GetMessages() {
+			webMsg := msg.GetMessage()
+			if webMsg == nil || webMsg.GetMessageTimestamp() == 0 {
 				continue
 			}
-
-			// Get timestamp from message info
-			timestamp := time.Time{}
-			if ts := latestMsg.Message.GetMessageTimestamp(); ts != 0 {
-				timestamp = time.Unix(int64(ts), 0)
-			} else {
+			// The same parsing whatsmeow uses for live messages: unwraps
+			// disappearing, view-once and edited messages, and finds the sender
+			evt, err := client.ParseWebMessage(jid, webMsg)
+			if err != nil {
 				continue
 			}
-
-			messageStore.StoreChat(chatJID, name, timestamp)
-
-			// Store messages
-			for _, msg := range messages {
-				if msg == nil || msg.Message == nil {
-					continue
-				}
-
-				// Extract text content
-				content := extractTextContent(msg.Message.Message)
-
-				// Extract media info
-				var mediaType, filename, url string
-				var mediaKey, fileSHA256, fileEncSHA256 []byte
-				var fileLength uint64
-
-				if msg.Message.Message != nil {
-					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
-				}
-
-				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
-
-				// Skip messages with no content and no media
-				if content == "" && mediaType == "" {
-					continue
-				}
-
-				// Determine sender
-				var sender string
-				isFromMe := false
-				if msg.Message.Key != nil {
-					if msg.Message.Key.FromMe != nil {
-						isFromMe = *msg.Message.Key.FromMe
-					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
-					} else if isFromMe {
-						sender = client.Store.ID.User
-					} else {
-						sender = jid.User
-					}
-				} else {
-					sender = jid.User
-				}
-
-				// Store message
-				msgID := ""
-				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
-					msgID = *msg.Message.Key.ID
-				}
-
-				// Get message timestamp
-				timestamp := time.Time{}
-				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					timestamp = time.Unix(int64(ts), 0)
-				} else {
-					continue
-				}
-
-				err = messageStore.StoreMessage(
-					msgID,
-					chatJID,
-					sender,
-					content,
-					timestamp,
-					isFromMe,
-					mediaType,
-					filename,
-					url,
-					mediaKey,
-					fileSHA256,
-					fileEncSHA256,
-					fileLength,
-				)
-				if err != nil {
-					logger.Warnf("Failed to store history message: %v", err)
-				} else {
-					syncedCount++
-					// Log successful message storage
-					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
-					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
-					}
-				}
+			if storeEvent(client, messageStore, evt, conversation, logger) {
+				syncedCount++
 			}
 		}
 	}
