@@ -10,10 +10,11 @@ You will get an answer within a week. Fixes are released as soon as they are rea
 
 ## What the bridge protects
 
-- The REST API listens on 127.0.0.1 only and needs the token in `whatsapp-bridge/store/.bridge-token`, a JSON body and a localhost `Host` header.
+- The REST API listens on 127.0.0.1 only and needs the token in `whatsapp-bridge/store/.bridge-token`, a localhost `Host` header and JSON bodies. The MCP server checks `/api/health` answers with that token before using the port.
 - File names chosen by senders are reduced to a plain name inside `whatsapp-bridge/store/`.
-- Files are only sent from the folders in `WHATSAPP_MEDIA_ROOTS` (by default your user folders and the temporary folders), never from `store/`.
-- `store/` (your login and every message) is readable only by you.
+- Files are only sent from `whatsapp-bridge/outbox` (or `WHATSAPP_MEDIA_ROOTS`). The opened file is checked, not the path, and nothing in `store/` is sent. Voice conversion happens after that check, with ffmpeg limited to audio and video formats.
+- Status, broadcast lists, channels and bots are never sent to. `WHATSAPP_READ_ONLY` turns sending off; `WHATSAPP_ALLOWED_RECIPIENTS` limits who can be messaged.
+- `store/` (your login and every message) and everything in it is made readable only by you, and message text is kept out of the bridge's log.
 
 ## What it cannot protect
 
