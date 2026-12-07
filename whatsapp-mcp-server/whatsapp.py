@@ -340,11 +340,11 @@ def list_chats(
             FROM chats
         """]
         
-        if include_last_message:
-            query_parts.append("""
-                LEFT JOIN messages ON chats.jid = messages.chat_jid 
-                AND chats.last_message_time = messages.timestamp
-            """)
+        # The SELECT always reads messages.*, so the join is needed either way
+        query_parts.append("""
+            LEFT JOIN messages ON chats.jid = messages.chat_jid
+            AND chats.last_message_time = messages.timestamp
+        """)
             
         where_clauses = []
         params = []
