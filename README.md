@@ -9,11 +9,11 @@
   <p>An MCP server that lets Claude, Cursor and other agents search your chats, read photos and documents, and send messages and files from your own WhatsApp account. A small bridge on your computer signs in as a linked device and keeps your messages in a local database.</p>
 
   <p>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB" alt="MIT license"></a>
-    <img src="https://img.shields.io/badge/MCP-server-111827" alt="MCP server">
-    <img src="https://img.shields.io/badge/bridge-Go_1.26-00ADD8" alt="Go bridge">
-    <img src="https://img.shields.io/badge/server-Python_3.11%2B-3776AB" alt="Python 3.11 or newer">
-    <img src="https://img.shields.io/badge/runs%20on-macOS_%7C_Linux_%7C_Windows-111827" alt="macOS, Linux and Windows">
+    <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT license"></a>
+    <img src="assets/badges/mcp.svg" alt="MCP server">
+    <img src="assets/badges/go.svg" alt="Go bridge">
+    <img src="assets/badges/python.svg" alt="Python 3.11 or newer">
+    <img src="assets/badges/platforms.svg" alt="macOS, Linux and Windows">
   </p>
 
   <p>
