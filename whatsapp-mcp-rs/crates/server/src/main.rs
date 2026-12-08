@@ -29,7 +29,9 @@ fn store_dir(args: &[String]) -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("WHATSAPP_STORE_DIR") {
         return Ok(PathBuf::from(dir));
     }
+    // Through a link on the PATH, the folder of the program itself
     let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     Ok(exe.parent().unwrap_or(Path::new(".")).join("store"))
 }
 
