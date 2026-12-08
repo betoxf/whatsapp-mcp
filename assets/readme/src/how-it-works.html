@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WhatsApp MCP: how it works</title>
+<link rel="stylesheet" href="shared.css">
+<script>if (location.search.includes('dark')) document.documentElement.classList.add('dark');</script>
+<style>
+  .stage { width: 1100px; height: 470px; }
+  .box { position: absolute; background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 16px 18px; }
+  .box h3 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .box p { margin-top: 6px; font-size: 12px; line-height: 1.45; color: var(--ink-2); }
+  .box .mono { display: inline-block; margin-top: 10px; font-size: 10.5px; color: var(--ink-3); }
+  .box .tag { position: absolute; top: -10px; left: 16px; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; padding: 3px 8px; border-radius: 999px; background: var(--paper); border: 1px solid var(--line-2); color: var(--ink-3); }
+  .box.mine { border: 1.5px dashed var(--line-2); box-shadow: none; background: var(--skeleton-2); }
+  .zone { position: absolute; left: 290px; top: 30px; width: 590px; height: 410px; border-radius: 24px; border: 1.5px dashed var(--line-2); }
+  .zone span { position: absolute; left: 20px; bottom: 14px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-3); }
+  svg.arrows { position: absolute; inset: 0; width: 1100px; height: 470px; overflow: visible; }
+  svg.arrows path { fill: none; stroke: var(--ink-3); stroke-width: 1.6; }
+  .lbl { position: absolute; font-size: 11px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+  .lock b { background: var(--green); }
+  .out b { background: var(--orange); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="zone"><span>Your computer</span></div>
+
+  <div class="box mine" style="left:36px; top:150px; width:210px; height:120px">
+    <h3>Your MCP client</h3>
+    <p>Claude Code, Claude Desktop, Cursor, or any client that speaks MCP.</p>
+  </div>
+
+  <div class="box" style="left:318px; top:150px; width:230px; height:130px">
+    <span class="tag">Python</span>
+    <h3>MCP server</h3>
+    <p>The tools your agent calls. Reads the database, and asks the bridge to send or download.</p>
+    <span class="mono">whatsapp-mcp-server/</span>
+  </div>
+
+  <div class="box" style="left:622px; top:150px; width:230px; height:130px">
+    <span class="tag">Go · whatsmeow</span>
+    <h3>Bridge</h3>
+    <p>Signed in as a linked device. Saves every message it sees, sends and downloads.</p>
+    <span class="mono">whatsapp-bridge/</span>
+  </div>
+
+  <div class="box mine" style="left:916px; top:150px; width:150px; height:120px">
+    <h3>WhatsApp</h3>
+    <p>Its servers, end-to-end encrypted, and your phone.</p>
+  </div>
+
+  <div class="box" style="left:470px; top:330px; width:200px; height:86px">
+    <h3>messages.db</h3>
+    <p>SQLite, readable only by you.</p>
+  </div>
+
+  <div class="box" style="left:704px; top:330px; width:150px; height:86px">
+    <h3>outbox/</h3>
+    <p>The only folder files are sent from.</p>
+  </div>
+
+  <svg class="arrows" viewBox="0 0 1100 470">
+    <defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--ink-3);stroke:none"/></marker></defs>
+    <path d="M248 210H314" marker-end="url(#a)"/>
+    <path d="M550 210H618" marker-end="url(#a)"/>
+    <path d="M854 210H912" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M420 282C420 320 470 340 488 344" marker-end="url(#a)"/>
+    <path d="M690 282C690 304 660 318 648 328" marker-end="url(#a)"/>
+    <path d="M780 328V286" marker-end="url(#a)"/>
+  </svg>
+
+  <div class="lbl" style="left:252px; top:186px">stdio</div>
+  <div class="chip lock" style="left:520px; top:112px"><b></b>token · 127.0.0.1 only</div>
+  <div class="lbl" style="left:432px; top:296px">reads</div>
+  <div class="lbl" style="left:690px; top:298px">writes</div>
+  <div class="chip out" style="left:796px; top:296px"><b></b>files to send</div>
+</div>
+</body>
+</html>
