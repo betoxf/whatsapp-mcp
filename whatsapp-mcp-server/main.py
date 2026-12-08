@@ -23,6 +23,10 @@ from whatsapp import (
     media_type_of as whatsapp_media_type_of,
     TRANSCRIBABLE,
     _now_db,
+    list_calls as whatsapp_list_calls,
+    get_group_info as whatsapp_get_group_info,
+    get_contact_info as whatsapp_get_contact_info,
+    list_blocked as whatsapp_list_blocked,
 )
 import asyncio
 import os
@@ -56,7 +60,8 @@ def list_messages(
     page: int = 0,
     include_context: bool = False,
     context_before: int = 1,
-    context_after: int = 1
+    context_after: int = 1,
+    starred: bool = False,
 ) -> List[Dict[str, Any]]:
     """Get WhatsApp messages matching specified criteria with optional context.
     
@@ -71,6 +76,7 @@ def list_messages(
         include_context: Whether to include messages before and after matches (default False)
         context_before: Number of messages to include before each match (default 1)
         context_after: Number of messages to include after each match (default 1)
+        starred: Only messages you starred
     """
     messages = whatsapp_list_messages(
         after=after,
@@ -82,7 +88,8 @@ def list_messages(
         page=page,
         include_context=include_context,
         context_before=context_before,
-        context_after=context_after
+        context_after=context_after,
+        starred=starred,
     )
     return messages
 
@@ -98,9 +105,13 @@ def list_chats(
     muted: Optional[bool] = None,
     groups_only: bool = False,
     people_only: bool = False,
+    unread: Optional[bool] = None,
+    label: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Get WhatsApp chats matching specified criteria. Each chat says whether it is
-    muted (and until when), archived or pinned; null means not known yet.
+    muted (and until when), archived or pinned, how many messages you have not read
+    (counted from when the bridge began tracking it), its disappearing-messages timer and
+    labels; null means not known yet.
     
     Args:
         query: Optional search term to filter chats by name or JID
@@ -112,6 +123,8 @@ def list_chats(
         muted: Optional: true for only muted (silenced) chats, false for only chats not muted
         groups_only: Only groups
         people_only: Only chats with one person
+        unread: Optional: true for chats with messages you have not read (or marked unread), false for read ones
+        label: Optional: only chats with this WhatsApp Business label
     """
     chats = whatsapp_list_chats(
         query=query,
@@ -123,6 +136,8 @@ def list_chats(
         muted=muted,
         groups_only=groups_only,
         people_only=people_only,
+        unread=unread,
+        label=label,
     )
     return chats
 
@@ -385,6 +400,60 @@ async def transcribe_media(message_id: str, chat_jid: str) -> str:
         return f"Transcription failed ({proc.returncode}): {err.decode(errors='replace').strip()[-500:]}. The file is at {path}."
     text = out.decode(errors="replace").strip()
     return f"Transcript of {kind} {message_id} (file: {path}):\n{text or '(no speech found)'}"
+
+@mcp.tool()
+@needs_bridge
+def list_calls(after: Optional[str] = None, limit: int = 20, page: int = 0) -> str:
+    """Voice and video calls as WhatsApp reported them, newest first: who called, when, and
+    whether it was answered, declined or ended (with WhatsApp's reason). Only calls since the
+    bridge began saving them are known.
+
+    Args:
+        after: Optional ISO-8601 time to only return calls after it (no time zone means this computer's local time)
+        limit: Maximum number of calls to return (default 20)
+        page: Page number for pagination (default 0)
+    """
+    return whatsapp_list_calls(after=after, limit=limit, page=page)
+
+
+@mcp.tool()
+@needs_bridge
+def get_group_info(group_jid: str) -> Dict[str, Any]:
+    """A group's members (with names and who is admin), description, settings and recent
+    changes (who joined, left, was made admin, renamed it). Asks WhatsApp, at most every 10 minutes per group.
+
+    Args:
+        group_jid: The group's JID (ends in @g.us)
+    """
+    try:
+        return whatsapp_get_group_info(group_jid)
+    except RuntimeError as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
+@needs_bridge
+def get_contact_info(jid: str) -> Dict[str, Any]:
+    """A person's WhatsApp "about" text, profile picture link, business name and whether you
+    blocked them. Asks WhatsApp, at most every 10 minutes per person.
+
+    Args:
+        jid: The person's JID or phone number
+    """
+    try:
+        return whatsapp_get_contact_info(jid)
+    except RuntimeError as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
+@needs_bridge
+def list_blocked_contacts() -> List[Dict[str, Any]]:
+    """The people you have blocked on WhatsApp."""
+    try:
+        return whatsapp_list_blocked()
+    except RuntimeError as e:
+        return [{"error": str(e)}]
 
 if __name__ == "__main__":
     # Start the bridge on demand; it stops when this server exits

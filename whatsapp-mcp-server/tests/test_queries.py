@@ -366,5 +366,97 @@ INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, medi
         self.assertIn("failed", self.transcribe("V1"))
 
 
+V5_V6 = """
+ALTER TABLE messages ADD COLUMN media_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN is_voice_note BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE chats ADD COLUMN read_until TEXT;
+ALTER TABLE chats ADD COLUMN marked_unread BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE chats ADD COLUMN disappearing_seconds INTEGER;
+ALTER TABLE messages ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN forwarded_score INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN view_once BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN undecryptable TEXT;
+CREATE TABLE reactions (message_id TEXT, chat_jid TEXT, sender TEXT, from_me BOOLEAN, emoji TEXT NOT NULL, at TIMESTAMP,
+  PRIMARY KEY (message_id, chat_jid, sender));
+CREATE TABLE poll_options (poll_id TEXT, chat_jid TEXT, idx INTEGER, name TEXT, PRIMARY KEY (poll_id, chat_jid, idx));
+CREATE TABLE poll_votes (poll_id TEXT, chat_jid TEXT, voter TEXT, options TEXT NOT NULL, at TIMESTAMP,
+  PRIMARY KEY (poll_id, chat_jid, voter));
+CREATE TABLE calls (call_id TEXT PRIMARY KEY, caller TEXT, group_jid TEXT, is_video BOOLEAN, is_group BOOLEAN,
+  offered_at TIMESTAMP, accepted_at TIMESTAMP, rejected_at TIMESTAMP, ended_at TIMESTAMP, end_reason TEXT);
+CREATE TABLE group_changes (group_jid TEXT, at TIMESTAMP, by TEXT, kind TEXT, detail TEXT);
+CREATE TABLE labels (id TEXT PRIMARY KEY, name TEXT, color INTEGER, deleted BOOLEAN NOT NULL DEFAULT 0);
+CREATE TABLE chat_labels (chat_jid TEXT, label_id TEXT, PRIMARY KEY (chat_jid, label_id));
+INSERT INTO meta VALUES ('unread_since', '2026-12-08 08:00:00+00:00');
+UPDATE chats SET read_until = '2026-12-08 09:45:00+00:00' WHERE jid = '120363@g.us';
+UPDATE chats SET marked_unread = 1 WHERE jid = '222@s.whatsapp.net';
+INSERT INTO labels VALUES ('1', 'Paid', 0, 0), ('2', 'Old', 0, 1);
+INSERT INTO chat_labels VALUES ('111@s.whatsapp.net', '1'), ('111@s.whatsapp.net', '2');
+UPDATE messages SET starred = 1, forwarded_score = 6 WHERE id = 'T1';
+UPDATE messages SET view_once = 1 WHERE id = 'T2';
+INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, undecryptable)
+  VALUES ('U1', '120363@g.us', '111', '', '2026-12-08 09:55:00+00:00', 0, 'not sent to this device (view_once)');
+INSERT INTO reactions VALUES ('T1', '120363@g.us', '1', 0, '👍', NULL), ('T1', '120363@g.us', '2', 0, '👍', NULL),
+  ('T1', '120363@g.us', '3', 0, '❤️', NULL);
+INSERT INTO poll_votes VALUES ('T2', '120363@g.us', '1', '["Monday"]', NULL), ('T2', '120363@g.us', '2', '["Monday","Tuesday"]', NULL);
+INSERT INTO calls VALUES ('C1', '111', '', 1, 0, '2026-12-08 10:00:00+00:00', NULL, NULL, '2026-12-08 10:00:30+00:00', 'timeout');
+INSERT INTO group_changes VALUES ('120363@g.us', '2026-12-08 10:10:00+00:00', '111', 'joined', '222');
+"""
+
+
+class PhoneStateTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        db = os.path.join(self.dir.name, "messages.db")
+        conn = sqlite3.connect(db)
+        conn.executescript(CURRENT + ATTENTION + V5_V6)
+        conn.close()
+        self._old = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = db
+
+    def tearDown(self):
+        whatsapp.MESSAGES_DB_PATH = self._old
+        self.dir.cleanup()
+
+    def test_unread_and_labels(self):
+        chats = {c.jid: c for c in whatsapp.list_chats(limit=50)}
+        # Team was read up to 09:45; T3 (09:50) and U1 (09:55) came after
+        self.assertEqual(chats["120363@g.us"].unread_count, 2)
+        # Alice's messages are before unread_since... except the 10:00 one in CURRENT
+        self.assertTrue(chats["222@s.whatsapp.net"].marked_unread)
+        self.assertEqual(chats["111@s.whatsapp.net"].labels, "Paid")
+        unread = {c.jid for c in whatsapp.list_chats(unread=True, limit=50)}
+        self.assertIn("120363@g.us", unread)
+        self.assertIn("222@s.whatsapp.net", unread)
+        self.assertEqual([c.jid for c in whatsapp.list_chats(label="paid")], ["111@s.whatsapp.net"])
+        self.assertEqual(whatsapp.list_chats(label="Old"), [])
+
+    def test_messages_show_reactions_votes_and_flags(self):
+        out = whatsapp.list_messages(chat_jid="120363@g.us", limit=50)
+        self.assertIn("reactions: 👍 2, ❤️ 1", out)
+        self.assertIn("votes: Monday 2, Tuesday 1", out)
+        self.assertIn("forwarded many times", out)
+        self.assertIn("starred", out)
+        self.assertIn("view once", out)
+        self.assertIn("did not get this message: not sent to this device (view_once)", out)
+        starred = whatsapp.list_messages(starred=True)
+        self.assertIn("@me look", starred)
+        self.assertNotIn("@all meeting", starred)
+
+    def test_calls(self):
+        out = whatsapp.list_calls()
+        self.assertIn("video call from Alice", out)
+        self.assertIn("(timeout)", out)
+        self.assertIn("no answer seen", out)
+
+    def test_group_info_adds_names_and_changes(self):
+        from unittest import mock
+        answer = {"jid": "120363@g.us", "members": [{"jid": "111@s.whatsapp.net", "phone": "111", "admin": True}]}
+        with mock.patch.object(whatsapp, "_bridge_get", return_value=answer):
+            info = whatsapp.get_group_info("120363@g.us")
+        self.assertEqual(info["members"][0]["name"], "Alice")
+        self.assertEqual(info["recent_changes"][0]["change"], "joined")
+        self.assertEqual(info["recent_changes"][0]["by"], "Alice")
+
+
 if __name__ == "__main__":
     unittest.main()
