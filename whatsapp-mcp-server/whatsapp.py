@@ -1225,6 +1225,12 @@ def get_poll_results(message_id: str, chat_jid: str) -> str:
         votes = cursor.fetchall()
         cursor.execute("SELECT content FROM messages WHERE id = ? AND chat_jid = ?", (message_id, chat_jid))
         row = cursor.fetchone()
+        # Your own vote comes from your phone number or private ID
+        mine = set()
+        for voter, _ in votes:
+            cursor.execute("SELECT 1 FROM messages WHERE is_from_me = 1 AND sender = ? LIMIT 1", (voter,))
+            if cursor.fetchone():
+                mine.add(voter)
     finally:
         conn.close()
     if not options:
@@ -1233,7 +1239,7 @@ def get_poll_results(message_id: str, chat_jid: str) -> str:
     voters: dict = {name: [] for name in options}
     for voter, chosen in votes:
         for name in json.loads(chosen):
-            voters.setdefault(name, []).append(_one_line(get_sender_name(voter)))
+            voters.setdefault(name, []).append("you" if voter in mine else _one_line(get_sender_name(voter)))
     question = row[0] if row and row[0] else message_id
     # Saved as "[poll] question: option / option"
     question = question.removeprefix("[poll] ").removesuffix(": " + " / ".join(options))

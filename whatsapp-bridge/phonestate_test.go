@@ -120,6 +120,17 @@ func TestReactions(t *testing.T) {
 	}
 }
 
+func TestPollVoteUnderTheOtherChatID(t *testing.T) {
+	s := samStore(t)
+	s.SavePollOptions("Q", "15550001@s.whatsapp.net", []string{"1. Red", "2. Blue"})
+	s.SavePollVote("Q", "9990001@lid", "9990001", whatsmeow.HashPollOptions([]string{"2. Blue"}), time.Unix(10, 0))
+	var chat, opts string
+	s.db.QueryRow("SELECT chat_jid, options FROM poll_votes WHERE poll_id = 'Q'").Scan(&chat, &opts)
+	if chat != "15550001@s.whatsapp.net" || opts != `["2. Blue"]` {
+		t.Fatalf("vote saved as %s %s", chat, opts)
+	}
+}
+
 func TestPollVotes(t *testing.T) {
 	s := samStore(t)
 	s.SavePollOptions("P", "120363@g.us", []string{"Monday", "Tuesday"})
