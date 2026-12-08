@@ -189,6 +189,29 @@ func migrate(db *sql.DB, path string) error {
 			return fmt.Errorf("step 2 (UTC times): %v", err)
 		}
 	}
+
+	if version < 3 {
+		// Names for people, copied from what whatsmeow knows (see names.go)
+		err := inTx(db, func(tx *sql.Tx) error {
+			for _, stmt := range []string{
+				`CREATE TABLE IF NOT EXISTS contacts (
+					jid TEXT PRIMARY KEY,
+					phone TEXT,
+					name TEXT NOT NULL,
+					source TEXT NOT NULL
+				)`,
+				"PRAGMA user_version = 3",
+			} {
+				if _, err := tx.Exec(stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("step 3 (contacts): %v", err)
+		}
+	}
 	return nil
 }
 

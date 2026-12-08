@@ -146,5 +146,64 @@ class CurrentSchemaTests(unittest.TestCase):
         self.assertIn("first", out)
 
 
+# The contacts table the bridge fills from the phone's address book (user_version 3)
+CONTACTS = """
+CREATE TABLE contacts (jid TEXT PRIMARY KEY, phone TEXT, name TEXT NOT NULL, source TEXT NOT NULL);
+INSERT INTO contacts VALUES ('777@lid', '111', 'Alice Smith', 'contact'),
+                            ('111@s.whatsapp.net', '111', 'Alice Smith', 'contact'),
+                            ('888@lid', '', 'Bob', 'push'),
+                            ('555@lid', '', 'Someone', 'push'),
+                            ('555@s.whatsapp.net', '555', 'Another person', 'contact');
+"""
+
+
+class ContactNameTests(CurrentSchemaTests):
+    def setUp(self):
+        super().setUp()
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.executescript(CONTACTS)
+        conn.close()
+
+    def test_private_id_shows_the_name_and_phone_number(self):
+        self.assertEqual(whatsapp.get_sender_name("777"), "Alice Smith (111)")
+        self.assertEqual(whatsapp.get_sender_name("111"), "Alice Smith (111)")
+
+    def test_profile_names_are_marked(self):
+        self.assertEqual(whatsapp.get_sender_name("888"), "~Bob (888)")
+
+    def test_a_number_meaning_two_people_stays_a_number(self):
+        self.assertEqual(whatsapp.get_sender_name("555"), "555")
+
+    def test_unknown_sender_falls_back_to_chat_names(self):
+        self.assertEqual(whatsapp.get_sender_name("424242"), "424242")
+
+    def test_search_finds_people_from_groups_with_real_names_first(self):
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.execute("INSERT INTO chats VALUES ('999@s.whatsapp.net', '~Alice fan', NULL)")
+        conn.commit()
+        conn.close()
+        found = whatsapp.search_contacts("alice")
+        self.assertEqual(found[0].name, "Alice")  # the chat, with its phone from contacts
+        self.assertEqual(found[0].phone_number, "111")
+        self.assertIn("777@lid", [c.jid for c in found])
+        self.assertEqual(found[-1].name, "~Alice fan")
+        self.assertEqual(whatsapp.search_contacts("bob")[0].name, "~Bob")
+
+    def test_search_by_phone_finds_the_private_id_chat(self):
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.execute("INSERT INTO chats VALUES ('777@lid', 'Alice Smith', NULL)")
+        conn.commit()
+        conn.close()
+        self.assertIn("777@lid", [c.jid for c in whatsapp.search_contacts("111")])
+
+    def test_old_database_without_contacts(self):
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.execute("DROP TABLE contacts")
+        conn.commit()
+        conn.close()
+        self.assertEqual(whatsapp.get_sender_name("111"), "Alice")
+        self.assertEqual([c.name for c in whatsapp.search_contacts("ali")], ["Alice"])
+
+
 if __name__ == "__main__":
     unittest.main()
