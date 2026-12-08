@@ -2422,11 +2422,14 @@ dependencies = [
 
 [[package]]
 name = "wa-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
  "log",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "wa-types",
  "whatsapp-rust",
@@ -2434,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "wa-security"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -2448,12 +2451,13 @@ dependencies = [
 
 [[package]]
 name = "wa-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "wa-types",
@@ -2461,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "wa-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2688,9 +2692,10 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "log",
  "qrcode",
  "rmcp",

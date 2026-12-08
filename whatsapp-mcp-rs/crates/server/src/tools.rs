@@ -260,7 +260,7 @@ pub struct WaitForReply {
     /// How long to wait, at most 600 (default 120)
     #[serde(default = "default_wait")]
     timeout_seconds: u64,
-    /// Also report typing (not available in the Rust version yet)
+    /// Also report whether they are typing or online. This marks you online for your contacts while waiting, so it is only allowed with WHATSAPP_ALLOW_ONLINE=1 (default False)
     #[serde(default)]
     watch_typing: bool,
 }
@@ -285,6 +285,47 @@ pub struct SendPoll {
 pub struct GroupJid {
     /// The group's JID (ends in @g.us)
     group_jid: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PersonJid {
+    /// The person's JID or phone number
+    jid: String,
+}
+
+/// presence.go `onlineAllowed`: watching typing marks you online
+fn online_refusal(policy: &wa_security::Policy) -> Option<&'static str> {
+    if policy.read_only {
+        return Some("watching typing marks you online, which read-only mode does not allow");
+    }
+    if !policy.allow_online {
+        return Some("watching typing marks you online for your contacts; set WHATSAPP_ALLOW_ONLINE=1 to allow it");
+    }
+    None
+}
+
+/// whatsapp.py `describe_presence`
+fn describe_presence(typing: Option<&wa_client::TypingState>, online: Option<&wa_client::OnlineState>) -> String {
+    let mut out = String::new();
+    if let Some(t) = typing {
+        out += &format!("They were {} at {}.\n", t.state, t.at.with_timezone(&chrono::Local).format("%H:%M:%S"));
+    }
+    if let Some(o) = online {
+        if o.online {
+            out += "They are online.\n";
+        } else if let Some(seen) = o.last_seen {
+            out += &format!("Last seen {}.\n", seen.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"));
+        }
+    }
+    out
+}
+
+/// whatsapp.py `get_group_info`: the bridge's answer, members named, and recent changes
+#[derive(serde::Serialize)]
+struct GroupInfo {
+    #[serde(flatten)]
+    info: wa_client::GroupDetails,
+    recent_changes: Vec<wa_store::GroupChange>,
 }
 
 /// Binds `$c` to the connected client, or answers why there is none
@@ -512,21 +553,52 @@ impl Tools {
         }
     }
 
-    #[tool(description = "Wait until someone answers in a chat: returns the messages they sent after your last message there, as soon as there are any (at once if they already answered). If nobody answers in time, says so, with whether your last message was delivered or read; call it again to keep waiting.")]
+    #[tool(description = "Wait until someone answers in a chat: returns the messages they sent after your last message there, as soon as there are any (at once if they already answered). If nobody answers in time, says so, with whether your last message was delivered or read; call it again to keep waiting. This waits within this conversation; it does not run in the background.")]
     async fn wait_for_reply(&self, Parameters(a): Parameters<WaitForReply>) -> Answer {
-        let timeout = a.timeout_seconds.min(MAX_WAIT_SECONDS) as f64;
+        let timeout = a.timeout_seconds.min(MAX_WAIT_SECONDS);
         let started = Instant::now();
         let since = wa_store::now_db();
-        let note = if a.watch_typing { "Typing not watched: not in the Rust version yet.\n" } else { "" };
+        let mut note = String::new();
+        let mut jids: Vec<String> = Vec::new();
+        if a.watch_typing {
+            jids = self.app.reads.person_chats(&a.chat_jid).unwrap_or_else(|_| vec![a.chat_jid.clone()]);
+            let refusal = match online_refusal(&self.app.policy) {
+                Some(r) => Some(r.to_string()),
+                None => {
+                    let guard = self.app.client.read().await;
+                    match guard.as_ref() {
+                        None => Some(self.app.client_error.read().await.clone()),
+                        Some(c) => c.watch_presence(&jids, timeout + 10).await.err().map(|e| e.to_string()),
+                    }
+                }
+            };
+            if let Some(r) = refusal {
+                note = format!("Typing not watched: {r}\n");
+                jids.clear();
+            }
+        }
+        let (mut last_typing, mut online) = (None, None);
         loop {
             let (replies, mine) = match self.app.reads.reply_status(&a.chat_jid, Some(&since)) {
                 Ok(r) => r,
                 Err(e) => return failed(e.to_string()),
             };
             let waited = started.elapsed().as_secs_f64();
-            if !replies.is_empty() || waited >= timeout {
+            if !jids.is_empty()
+                && let Some(c) = self.app.client.read().await.as_ref()
+            {
+                let st = c.presence_status(&jids);
+                last_typing = st.typing.or(last_typing);
+                online = st.online.or(online);
+            }
+            if !replies.is_empty() || waited >= timeout as f64 {
                 return match self.app.reads.describe_wait(&a.chat_jid, &replies, mine.as_ref(), waited) {
-                    Ok(s) => text(format!("{note}{s}")),
+                    Ok(mut s) => {
+                        if replies.is_empty() {
+                            s += &describe_presence(last_typing.as_ref(), online.as_ref());
+                        }
+                        text(format!("{note}{s}"))
+                    }
                     Err(e) => failed(e.to_string()),
                 };
             }
@@ -578,19 +650,61 @@ impl Tools {
         }
     }
 
-    #[tool(description = "A group's members, admins, description and settings. Not in the Rust version yet.")]
-    async fn get_group_info(&self, Parameters(_a): Parameters<GroupJid>) -> Answer {
-        one(&json!({"error": "not in the Rust version yet"}))
+    #[tool(description = "A group's members (with names and who is admin), description, settings and recent changes (who joined, left, was made admin, renamed it). Asks WhatsApp, at most every 10 minutes per group.")]
+    async fn get_group_info(&self, Parameters(a): Parameters<GroupJid>) -> Answer {
+        let guard = self.app.client.read().await;
+        let Some(c) = guard.as_ref() else {
+            return one(&json!({"error": self.app.client_error.read().await.clone()}));
+        };
+        let mut info = match c.group_info(&a.group_jid).await {
+            Ok(i) => i,
+            Err(e) => return one(&json!({"error": e.to_string()})),
+        };
+        for m in info.members.iter_mut().flatten() {
+            let who = if m.phone.is_empty() { m.jid.split('@').next().unwrap_or(&m.jid).to_string() } else { m.phone.clone() };
+            m.name = Some(self.app.reads.get_sender_name(&who));
+        }
+        let recent_changes = self.app.reads.group_changes(&a.group_jid).unwrap_or_default();
+        one(&GroupInfo { info, recent_changes })
     }
 
-    #[tool(description = "A person's about text, profile picture and whether you blocked them. Not in the Rust version yet.")]
-    async fn get_contact_info(&self, Parameters(_a): Parameters<Jid>) -> Answer {
-        one(&json!({"error": "not in the Rust version yet"}))
+    #[tool(description = "A person's WhatsApp \"about\" text, profile picture link, business name and whether you blocked them. Asks WhatsApp, at most every 10 minutes per person.")]
+    async fn get_contact_info(&self, Parameters(a): Parameters<PersonJid>) -> Answer {
+        let guard = self.app.client.read().await;
+        let Some(c) = guard.as_ref() else {
+            return one(&json!({"error": self.app.client_error.read().await.clone()}));
+        };
+        let jid = if a.jid.contains('@') { a.jid.clone() } else { format!("{}@s.whatsapp.net", a.jid.trim_start_matches('+')) };
+        match c.person_info(&jid).await {
+            Ok(mut info) => {
+                info.name = Some(self.app.reads.get_sender_name(&a.jid));
+                one(&info)
+            }
+            Err(e) => one(&json!({"error": e.to_string()})),
+        }
     }
 
-    #[tool(description = "The people you have blocked on WhatsApp. Not in the Rust version yet.")]
+    #[tool(description = "The people you have blocked on WhatsApp.")]
     async fn list_blocked_contacts(&self) -> Answer {
-        items(&[json!({"error": "not in the Rust version yet"})])
+        let guard = self.app.client.read().await;
+        let Some(c) = guard.as_ref() else {
+            return items(&[json!({"error": self.app.client_error.read().await.clone()})]);
+        };
+        match c.blocked_numbers().await {
+            Ok(list) => {
+                // One entry per person, by phone number when your contacts know
+                // the private ID WhatsApp gave
+                let mut seen = std::collections::HashSet::new();
+                let people: Vec<_> = list
+                    .iter()
+                    .map(|u| self.app.reads.phone_of_lid(u).unwrap_or_else(|| u.clone()))
+                    .filter(|u| seen.insert(u.clone()))
+                    .map(|u| json!({"number": u, "name": self.app.reads.get_sender_name(&u)}))
+                    .collect();
+                items(&people)
+            }
+            Err(e) => items(&[json!({"error": e.to_string()})]),
+        }
     }
 
     #[tool(description = "Send a WhatsApp poll people answer with a tap. WhatsApp polls cannot hold pictures, so with image_paths each picture is sent first, captioned with its numbered option (\"1. Red truck\"), then the poll with the same numbered options.")]

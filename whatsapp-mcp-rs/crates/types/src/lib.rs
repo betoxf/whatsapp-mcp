@@ -105,6 +105,54 @@ pub enum StoreEvent {
     ReadUntil { chat_jid: String, until: DateTime<Utc> },
     /// A poll's option names, in order (votes arrive as hashes of them)
     PollOptions { poll_id: String, chat_jid: String, names: Vec<String> },
-    /// A decrypted vote: the option names chosen; empty withdraws it
-    PollVote { poll_id: String, chat_jid: String, voter: String, options: Vec<String>, at: DateTime<Utc> },
+    /// A decrypted vote: the SHA-256 hashes of the options chosen (the store
+    /// names them from the poll's saved options); empty withdraws it
+    PollVote { poll_id: String, chat_jid: String, voter: String, hashes: Vec<Vec<u8>>, at: DateTime<Utc> },
+    /// You marked a chat as unread (true) on your phone
+    MarkedUnread { chat_jid: String, unread: bool },
+    /// You starred or unstarred a message
+    Star { chat_jid: String, message_id: String, starred: bool },
+    /// You deleted a message for yourself. `from_full_sync`: found by a full
+    /// read of your settings, so it may be old and only waits in pending_deletes.
+    DeleteForMe { chat_jid: String, message_id: String, from_full_sync: bool },
+    /// You cleared a chat (starred messages stay) or deleted it, up to `until`
+    ClearChat { chat_jid: String, until: DateTime<Utc>, delete_chat: bool, from_full_sync: bool },
+    /// A WhatsApp Business label was made, changed or deleted
+    Label { id: String, name: String, color: i32, deleted: bool },
+    /// A label was put on (`on`) or taken off a chat
+    ChatLabel { chat_jid: String, label_id: String, on: bool },
+    /// A chat's disappearing-messages timer; 0 is off
+    Disappearing { chat_jid: String, seconds: u32 },
+    /// A call was offered to you (or a group you are in)
+    CallOffer { call_id: String, caller: String, group_jid: String, video: bool, group: bool, at: DateTime<Utc> },
+    /// What happened to a call afterwards
+    CallUpdate { call_id: String, outcome: CallOutcome, at: DateTime<Utc> },
+    /// Changes to a group: who joined, left or was made admin, its name,
+    /// description and settings. `by` is the user part of who did it, or "".
+    GroupChange { group_jid: String, by: String, at: DateTime<Utc>, changes: Vec<GroupChangeKind> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallOutcome {
+    Accepted,
+    Rejected,
+    /// Ended, with WhatsApp's reason if it gave one
+    Ended(String),
+}
+
+/// One change to a group, as `group_changes` keeps it (extras.go `handleGroupInfo`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupChangeKind {
+    Name(String),
+    Description(String),
+    /// User parts of the people
+    Joined(Vec<String>),
+    Left(Vec<String>),
+    MadeAdmin(Vec<String>),
+    NoLongerAdmin(Vec<String>),
+    OnlyAdminsSend(bool),
+    OnlyAdminsEditInfo(bool),
+    /// Seconds, 0 is off
+    Disappearing(u32),
+    Deleted,
 }

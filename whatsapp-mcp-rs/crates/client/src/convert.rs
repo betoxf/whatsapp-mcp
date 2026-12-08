@@ -273,6 +273,18 @@ pub fn media_length(msg: &wa::Message) -> (u32, bool) {
     (0, false)
 }
 
+/// A chat's disappearing-messages timer from a message: the setting itself,
+/// or the timer every message in such a chat carries (main.go `noteDisappearing`)
+pub fn disappearing(msg: &wa::Message) -> Option<u32> {
+    let base = msg.get_base_message();
+    if let Some(pm) = base.protocol_message.as_option()
+        && pm.r#type == Some(ProtocolType::EPHEMERAL_SETTING)
+    {
+        return Some(pm.ephemeral_expiration.unwrap_or_default());
+    }
+    msg.context_info().and_then(|ci| ci.expiration).filter(|e| *e > 0)
+}
+
 /// Whether a message tags you, tags without naming anyone (usually "@all"),
 /// replies to one of your messages, or was forwarded.
 pub fn note_attention(row: &mut MessageRow, msg: &wa::Message, me: &OwnIds) {
@@ -348,17 +360,6 @@ pub fn selectable_count(multiple: bool) -> u32 {
     if multiple { 0 } else { 1 }
 }
 
-/// The option names a vote picked, from the SHA-256 hashes it carries.
-pub fn names_for_hashes(names: &[String], hashes: &[Vec<u8>]) -> Vec<String> {
-    names
-        .iter()
-        .filter(|n| {
-            let h = whatsapp_rust::wacore::poll::compute_option_hash(n);
-            hashes.iter().any(|want| want.as_slice() == h.as_slice())
-        })
-        .cloned()
-        .collect()
-}
 
 /// The CDN direct path inside a saved media URL. Keeps the query string: it
 /// carries the auth tokens the CDN checks. A direct path comes back unchanged.
@@ -653,14 +654,27 @@ mod tests {
     }
 
     #[test]
-    fn vote_hashes_map_back_to_names() {
-        let names = vec!["1. Red".to_string(), "2. Blue".to_string(), "3. Green".to_string()];
-        let hashes = vec![
-            whatsapp_rust::wacore::poll::compute_option_hash("3. Green").to_vec(),
-            whatsapp_rust::wacore::poll::compute_option_hash("1. Red").to_vec(),
-        ];
-        assert_eq!(names_for_hashes(&names, &hashes), vec!["1. Red", "3. Green"]);
-        assert!(names_for_hashes(&names, &[]).is_empty());
+    fn disappearing_timer_from_setting_or_context() {
+        let mut m = wa::Message::default();
+        assert_eq!(disappearing(&m), None);
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.r#type = Some(ProtocolType::EPHEMERAL_SETTING);
+        pm.ephemeral_expiration = Some(0);
+        m.protocol_message = MessageField::some(pm);
+        assert_eq!(disappearing(&m), Some(0)); // turned off
+        let mut ci = wa::ContextInfo::default();
+        ci.expiration = Some(604800);
+        assert_eq!(disappearing(&with_context(ci)), Some(604800));
+        assert_eq!(disappearing(&with_context(wa::ContextInfo::default())), None);
+    }
+
+    #[test]
+    fn vote_hashes_are_sha256_of_the_names() {
+        // The store names votes by hashing the saved options the same way
+        use sha2::Digest;
+        for name in ["1. Red", "Ñandú 🚚", ""] {
+            assert_eq!(whatsapp_rust::wacore::poll::compute_option_hash(name).to_vec(), sha2::Sha256::digest(name.as_bytes()).to_vec());
+        }
     }
 
     #[test]
