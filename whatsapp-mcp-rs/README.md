@@ -34,9 +34,13 @@ whatsapp-mcp                       # run as the MCP server
 | `client` | WhatsApp through [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) 0.8 (pinned); never sends read receipts, and shows you online only while `wait_for_reply` watches typing with `WHATSAPP_ALLOW_ONLINE=1` |
 | `server` | The program and its 21 MCP tools |
 
-It does everything the Go bridge does: group and contact info, the blocked
+It has every tool and record the Go bridge has: group and contact info, the blocked
 list, typing while waiting for a reply, calls, labels, stars, group changes,
 disappearing-message timers, and deletes from your phone. Deletes found by the
 first full read of your phone's settings may be old, so they wait:
 `whatsapp-mcp phone-deletes` says how many messages they would remove, and
 `whatsapp-mcp phone-deletes --apply` removes them.
+
+Known gap: whatsapp-rust 0.8 has an open issue with sending to groups
+([oxidezap/whatsapp-rust#2233](https://github.com/oxidezap/whatsapp-rust/issues/2233));
+sending to a group is not tested here yet. Sending to people works.

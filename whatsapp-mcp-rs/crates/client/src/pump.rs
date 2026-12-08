@@ -24,8 +24,10 @@ use crate::presence;
 use crate::convert::{self, Origin};
 
 /// Marks that the one-time full read of chat settings (mute, archive, pin,
-/// read marks) is done, like the Go bridge's `chat_state_synced` meta key.
-const SETTINGS_SYNCED: &str = "wa-client-settings-synced";
+/// read marks, stars, labels, deletes) is done, like the Go bridge's
+/// `phone_state_synced` meta key. A new name from v0.2: stores read before
+/// stars, labels and deletes were kept read everything once more.
+const SETTINGS_SYNCED: &str = "wa-client-phone-state-synced";
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -315,8 +317,16 @@ fn group_change(action: &GroupNotificationAction) -> Option<GroupChangeKind> {
 /// extras.go `handleCallEvent`: calls as WhatsApp reports them
 async fn call(shared: &Shared, c: &whatsapp_rust::wacore::types::call::IncomingCall) {
     let at = c.timestamp.map(time_of).unwrap_or_else(Utc::now);
-    let caller = |creator: &Jid| if creator.user.is_empty() { c.from.user.to_string() } else { creator.user.to_string() };
-    let event = match &c.action {
+    if let Some(event) = call_event(&c.action, &c.from, at) {
+        shared.emit(event).await;
+    }
+}
+
+/// What a call stanza means for the calls table: offered, accepted,
+/// rejected or ended (with WhatsApp's reason)
+fn call_event(action: &CallAction, from: &Jid, at: DateTime<Utc>) -> Option<StoreEvent> {
+    let caller = |creator: &Jid| if creator.user.is_empty() { from.user.to_string() } else { creator.user.to_string() };
+    Some(match action {
         CallAction::Offer { call_id, call_creator, caller_pn, is_video, group_jid, .. } => StoreEvent::CallOffer {
             call_id: call_id.clone(),
             caller: caller_pn.as_ref().map(|p| p.user.to_string()).unwrap_or_else(|| caller(call_creator)),
@@ -340,9 +350,8 @@ async fn call(shared: &Shared, c: &whatsapp_rust::wacore::types::call::IncomingC
             outcome: CallOutcome::Ended(reason.clone().unwrap_or_default()),
             at,
         },
-        _ => return,
-    };
-    shared.emit(event).await;
+        _ => return None,
+    })
 }
 
 /// The phone number user part for a JID, from the JID itself or its
@@ -742,6 +751,61 @@ mod tests {
         assert_eq!(history_actor(Some(&k), "g@g.us", "111"), ("333".into(), false));
         k.from_me = Some(true);
         assert_eq!(history_actor(Some(&k), "g@g.us", "111"), ("111".into(), true));
+    }
+
+    #[test]
+    fn range_end_prefers_the_last_message() {
+        let at = Timestamp::from_millis(5_000_000).unwrap();
+        assert_eq!(range_end(Some(1000), at), DateTime::from_timestamp(1000, 0).unwrap());
+        assert_eq!(range_end(Some(0), at), time_of(at));
+        assert_eq!(range_end(None, at), time_of(at));
+    }
+
+    #[test]
+    fn group_changes_name_people_by_phone() {
+        let lid = Jid::new("999", Server::Lid);
+        let pn = Jid::new("15550100", Server::Pn);
+        let with_phone = GroupParticipantInfo::builder().jid(lid.clone()).phone_number(pn).build();
+        let lid_only = GroupParticipantInfo::builder().jid(Jid::new("888", Server::Lid)).build();
+        assert_eq!(
+            group_change(&GroupNotificationAction::add().participants(vec![with_phone.clone(), lid_only]).build()),
+            Some(GroupChangeKind::Joined(vec!["15550100".into(), "888".into()]))
+        );
+        assert_eq!(
+            group_change(&GroupNotificationAction::promote().participants(vec![with_phone]).build()),
+            Some(GroupChangeKind::MadeAdmin(vec!["15550100".into()]))
+        );
+        assert_eq!(group_change(&GroupNotificationAction::ephemeral().expiration(86400).build()), Some(GroupChangeKind::Disappearing(86400)));
+        assert_eq!(group_change(&GroupNotificationAction::Announce), Some(GroupChangeKind::OnlyAdminsSend(true)));
+        assert_eq!(group_change(&GroupNotificationAction::Unlocked), Some(GroupChangeKind::OnlyAdminsEditInfo(false)));
+        assert_eq!(
+            group_change(&GroupNotificationAction::description().id("d1".into()).build()),
+            Some(GroupChangeKind::Description(String::new()))
+        );
+        assert_eq!(group_change(&GroupNotificationAction::delete().build()), Some(GroupChangeKind::Deleted));
+        assert_eq!(group_change(&GroupNotificationAction::invite().code("x".into()).build()), None);
+    }
+
+    #[test]
+    fn calls_from_stanzas() {
+        let from = Jid::new("15550100", Server::Pn);
+        let at = DateTime::from_timestamp(100, 0).unwrap();
+        let terminate = CallAction::Terminate {
+            call_id: "C1".into(),
+            call_creator: from.clone(),
+            reason: Some("timeout".into()),
+            duration: None,
+            audio_duration: None,
+        };
+        assert_eq!(
+            call_event(&terminate, &from, at),
+            Some(StoreEvent::CallUpdate { call_id: "C1".into(), outcome: CallOutcome::Ended("timeout".into()), at })
+        );
+        let notice = CallAction::OfferNotice { call_id: "C2".into(), call_creator: Jid::new("", Server::Pn), is_video: true, is_group: true };
+        assert_eq!(
+            call_event(&notice, &from, at),
+            Some(StoreEvent::CallOffer { call_id: "C2".into(), caller: "15550100".into(), group_jid: String::new(), video: true, group: true, at })
+        );
     }
 
     #[test]

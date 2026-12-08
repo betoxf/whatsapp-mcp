@@ -2,10 +2,12 @@
 //! saved login, turn everything that arrives into `wa_types::StoreEvent`, and
 //! send text, media and polls.
 //!
-//! Privacy: the account is never shown online and no read or played receipt
-//! is ever sent. `PresencePolicy::Manual` stops the library from announcing
-//! `available` on connect and on push-name updates; nothing here calls
-//! `presence().set_*`, `mark_as_read`, `mark_as_played` or
+//! Privacy: no read or played receipt is ever sent, and the account is shown
+//! online only while a typing watch runs (`watch_presence`, which the server
+//! allows only with WHATSAPP_ALLOW_ONLINE=1; it goes offline again when the
+//! watch ends). `PresencePolicy::Manual` stops the library from announcing
+//! `available` on connect and on push-name updates; only presence.rs calls
+//! `presence().set_*`, and nothing calls `mark_as_read`, `mark_as_played` or
 //! `set_force_active_delivery_receipts`. Delivery receipts still go out, as
 //! `type="inactive"` (not shown as ticks), like the Go bridge's whatsmeow.
 //!

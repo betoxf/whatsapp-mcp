@@ -654,6 +654,21 @@ mod tests {
     }
 
     #[test]
+    fn disappearing_timer_from_setting_or_context() {
+        let mut m = wa::Message::default();
+        assert_eq!(disappearing(&m), None);
+        let mut pm = wa::message::ProtocolMessage::default();
+        pm.r#type = Some(ProtocolType::EPHEMERAL_SETTING);
+        pm.ephemeral_expiration = Some(0);
+        m.protocol_message = MessageField::some(pm);
+        assert_eq!(disappearing(&m), Some(0)); // turned off
+        let mut ci = wa::ContextInfo::default();
+        ci.expiration = Some(604800);
+        assert_eq!(disappearing(&with_context(ci)), Some(604800));
+        assert_eq!(disappearing(&with_context(wa::ContextInfo::default())), None);
+    }
+
+    #[test]
     fn vote_hashes_are_sha256_of_the_names() {
         // The store names votes by hashing the saved options the same way
         use sha2::Digest;
