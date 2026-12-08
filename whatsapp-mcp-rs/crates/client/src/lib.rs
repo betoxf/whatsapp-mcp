@@ -14,7 +14,12 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod convert;
+mod lookups;
+mod presence;
 mod pump;
+
+pub use lookups::{GroupDetails, GroupMember, PersonDetails};
+pub use presence::{OnlineState, TypingState, WatchStatus};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +36,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::{PresencePolicy, Server};
 
 pub use convert::OwnIds;
@@ -330,6 +336,47 @@ impl WaClient {
         Ok(())
     }
 
+    /// A group's members, admins, description and settings, as the Go
+    /// bridge's `/api/group` answered (asked at most every 10 minutes)
+    pub async fn group_info(&self, group_jid: &str) -> Result<GroupDetails> {
+        self.ready()?;
+        let jid: Jid = group_jid.parse().map_err(|_| anyhow!("invalid group JID"))?;
+        if !jid.is_group() {
+            bail!("not a group JID (it ends in @g.us)");
+        }
+        lookups::group(&self.shared, &jid).await
+    }
+
+    /// A person's about text, picture link, business name and whether you
+    /// blocked them, as the Go bridge's `/api/person` answered
+    pub async fn person_info(&self, jid: &str) -> Result<PersonDetails> {
+        self.ready()?;
+        let jid: Jid = jid.parse().map_err(|_| anyhow!("invalid JID"))?;
+        if jid.user.is_empty() || jid.is_group() {
+            bail!("give a person's JID or phone number");
+        }
+        lookups::person(&self.shared, &jid.to_non_ad()).await
+    }
+
+    /// The people you blocked: one phone number (or private ID) each
+    pub async fn blocked_numbers(&self) -> Result<Vec<String>> {
+        self.ready()?;
+        lookups::blocked_numbers(&self.shared).await
+    }
+
+    /// Starts or extends a typing watch on 1 to 4 chats for `seconds`. This
+    /// marks you online; the caller checks that the settings allow it.
+    pub async fn watch_presence(&self, jids: &[String], seconds: u64) -> Result<()> {
+        self.ready()?;
+        let parsed = parse_watch_jids(jids)?;
+        presence::watch(&self.shared, &parsed, Duration::from_secs(seconds)).await
+    }
+
+    /// What is known now about typing and online status in these chats
+    pub fn presence_status(&self, jids: &[String]) -> WatchStatus {
+        presence::status(&self.shared.state.presence, jids)
+    }
+
     pub async fn send_text(&self, to: &str, text: &str) -> Result<Sent> {
         self.ready()?;
         let jid = parse_recipient(to)?;
@@ -411,7 +458,7 @@ impl WaClient {
             .await
             .map_err(|e| anyhow!("the poll was not sent: {e}"))?;
         let (result, creator, secret) = created.into_parts();
-        pump::remember_own_poll(&self.shared, &result, &creator, secret, &labels).await;
+        pump::remember_own_poll(&self.shared, &result, &creator, secret).await;
         Ok(pump::note_sent(&self.shared, &result).await)
     }
 
@@ -463,6 +510,13 @@ impl Drop for WaClient {
 }
 
 /// A phone number ("+1 555 0100") or a JID string as a JID we may send to.
+fn parse_watch_jids(jids: &[String]) -> Result<Vec<Jid>> {
+    if jids.is_empty() || jids.len() > 4 {
+        bail!("give one to four JIDs");
+    }
+    jids.iter().map(|j| j.parse::<Jid>().ok().filter(|j| !j.user.is_empty()).ok_or_else(|| anyhow!("invalid JID"))).collect()
+}
+
 pub fn parse_recipient(to: &str) -> Result<Jid> {
     let to = to.trim();
     if to.contains('@') {

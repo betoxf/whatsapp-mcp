@@ -12,6 +12,7 @@ path = "src/main.rs"
 wa-types.workspace = true
 wa-store.workspace = true
 wa-security.workspace = true
+chrono.workspace = true
 wa-client.workspace = true
 rmcp.workspace = true
 tokio.workspace = true

@@ -3,6 +3,7 @@
 //! stdin/stdout.
 //!
 //!     whatsapp-mcp link [--phone 15551234567]   link this computer (once)
+//!     whatsapp-mcp phone-deletes [--apply]      deletes from your phone found by the first full sync
 //!     whatsapp-mcp                              run as an MCP server
 //!
 //! Stdout carries only MCP messages; logs go to store/whatsapp-mcp.log.
@@ -58,7 +59,29 @@ fn main() -> Result<()> {
         let phone = args.iter().position(|a| a == "--phone").and_then(|i| args.get(i + 1)).cloned();
         return runtime.block_on(link(&store, phone));
     }
+    if args.get(1).map(String::as_str) == Some("phone-deletes") {
+        return phone_deletes(&store, args.iter().any(|a| a == "--apply"));
+    }
     runtime.block_on(serve(store))
+}
+
+fn messages_db(store_dir: &Path) -> PathBuf {
+    std::env::var_os("WHATSAPP_MESSAGES_DB").map(PathBuf::from).unwrap_or_else(|| store_dir.join("messages.db"))
+}
+
+/// Deletes and clears you did on your phone before this computer was linked
+/// (or before this version) wait, because they may be old: this says how much
+/// they would remove, and `--apply` carries them out.
+fn phone_deletes(store_dir: &Path, apply: bool) -> Result<()> {
+    let store = Store::open(messages_db(store_dir))?;
+    let (messages, chats) = store.pending_deletes()?;
+    if !apply {
+        eprintln!("Deletes from your phone waiting: {messages} messages in {chats} chats. Run with --apply to remove them.");
+        return Ok(());
+    }
+    let n = store.apply_pending_deletes()?;
+    eprintln!("Removed {n} messages.");
+    Ok(())
 }
 
 /// Shows the codes on the terminal (stderr) until the phone accepts one.
@@ -101,9 +124,7 @@ pub struct App {
 async fn serve(store_dir: PathBuf) -> Result<()> {
     // WHATSAPP_MESSAGES_DB keeps the history in another messages.db (the Go
     // bridge's, say); never run both programs on one database at once
-    let db_path = std::env::var_os("WHATSAPP_MESSAGES_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| store_dir.join("messages.db"));
+    let db_path = messages_db(&store_dir);
     let store = Arc::new(Store::open(&db_path)?);
     let reads = match std::env::var_os("WHATSAPP_READ_DB") {
         Some(path) => Arc::new(Store::open_read_only(path)?),

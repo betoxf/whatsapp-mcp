@@ -31,9 +31,12 @@ whatsapp-mcp                       # run as the MCP server
 | `types` | What the WhatsApp side tells the database side |
 | `store` | `messages.db`: the same schema (version 6) and the same answers as the Python server |
 | `security` | Outbox-only sending, safe file names, recipient rules, voice notes (ffmpeg, or `--features native-voice`) |
-| `client` | WhatsApp through [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) 0.8 (pinned); never shows you online or sends read receipts |
+| `client` | WhatsApp through [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) 0.8 (pinned); never sends read receipts, and shows you online only while `wait_for_reply` watches typing with `WHATSAPP_ALLOW_ONLINE=1` |
 | `server` | The program and its 21 MCP tools |
 
-Not in the Rust version yet: group info, contact info, the blocked list, typing
-watch, calls, labels, stars, phone-side deletes, and votes on polls created
-before the program started.
+It does everything the Go bridge does: group and contact info, the blocked
+list, typing while waiting for a reply, calls, labels, stars, group changes,
+disappearing-message timers, and deletes from your phone. Deletes found by the
+first full read of your phone's settings may be old, so they wait:
+`whatsapp-mcp phone-deletes` says how many messages they would remove, and
+`whatsapp-mcp phone-deletes --apply` removes them.

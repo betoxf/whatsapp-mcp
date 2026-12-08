@@ -2427,6 +2427,9 @@ dependencies = [
  "anyhow",
  "chrono",
  "log",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "wa-types",
  "whatsapp-rust",
@@ -2454,6 +2457,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "wa-types",
@@ -2691,6 +2695,7 @@ name = "whatsapp-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "log",
  "qrcode",
  "rmcp",

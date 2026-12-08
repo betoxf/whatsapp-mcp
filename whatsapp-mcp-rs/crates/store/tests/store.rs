@@ -7,7 +7,12 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use tempfile::TempDir;
 use wa_store::{ContactRow, Store, db_time, needs_name};
-use wa_types::{MessageChange, MessageRow, Mute, NameSource, ReceiptKind, StoreEvent};
+use sha2::Digest;
+use wa_types::{CallOutcome, GroupChangeKind, MessageChange, MessageRow, Mute, NameSource, ReceiptKind, StoreEvent};
+
+fn hash(name: &str) -> Vec<u8> {
+    sha2::Sha256::digest(name.as_bytes()).to_vec()
+}
 
 const GROUP: &str = "120363@g.us";
 
@@ -564,7 +569,7 @@ fn poll_vote_under_the_other_chat_id() {
         poll_id: "Q".into(),
         chat_jid: "9990001@lid".into(),
         voter: "9990001".into(),
-        options: vec!["2. Blue".into()],
+        hashes: vec![hash("2. Blue")],
         at: unix(10),
     });
     assert_eq!(t.text("SELECT chat_jid FROM poll_votes WHERE poll_id = 'Q'").as_deref(), Some("15550001@s.whatsapp.net"));
@@ -580,7 +585,7 @@ fn poll_votes() {
             poll_id: "P".into(),
             chat_jid: GROUP.into(),
             voter: "1001".into(),
-            options: opts.iter().map(|s| s.to_string()).collect(),
+            hashes: opts.iter().map(|s| hash(s)).collect(),
             at: unix(at),
         })
         .unwrap();
@@ -594,6 +599,106 @@ fn poll_votes() {
     // Options are kept once; names are written like Go's JSON
     t.apply(StoreEvent::PollOptions { poll_id: "P".into(), chat_jid: GROUP.into(), names: vec!["x".into()] });
     assert_eq!(t.text("SELECT name FROM poll_options WHERE idx = 0").as_deref(), Some("Monday"));
-    vote(&["A & <B>"], 40);
-    assert_eq!(t.text("SELECT options FROM poll_votes").as_deref(), Some(r#"["A \u0026 \u003cB\u003e"]"#));
+    // A vote for an option this computer does not know
+    vote(&["Friday"], 40);
+    assert_eq!(t.text("SELECT options FROM poll_votes").as_deref(), Some(r#"["(an option this computer does not know)"]"#));
+    // Two options at once, named like Go's JSON
+    t.apply(StoreEvent::PollOptions { poll_id: "R".into(), chat_jid: GROUP.into(), names: vec!["A & <B>".into(), "C".into()] });
+    t.s.apply(&StoreEvent::PollVote { poll_id: "R".into(), chat_jid: GROUP.into(), voter: "2002".into(), hashes: vec![hash("C"), hash("A & <B>")], at: unix(50) }).unwrap();
+    assert_eq!(t.text("SELECT options FROM poll_votes WHERE poll_id = 'R'").as_deref(), Some(r#"["A \u0026 \u003cB\u003e","C"]"#));
+}
+
+// --- phonestate.go, extras.go: stars, deletes, labels, calls, group changes ---
+
+const SAM_LID: &str = "777@lid";
+
+#[test]
+fn stars_unread_and_disappearing_reach_both_chats_of_a_person() {
+    let t = sam_store();
+    t.apply(StoreEvent::Star { chat_jid: SAM_LID.into(), message_id: "a".into(), starred: true });
+    assert_eq!(t.text("SELECT group_concat(id) FROM messages WHERE starred = 1").as_deref(), Some("a"));
+    t.apply(StoreEvent::MarkedUnread { chat_jid: SAM.into(), unread: true });
+    assert_eq!(t.count("SELECT count(*) FROM chats WHERE marked_unread = 1"), 2);
+    t.apply(StoreEvent::Disappearing { chat_jid: SAM_LID.into(), seconds: 86400 });
+    assert_eq!(t.count("SELECT count(*) FROM chats WHERE disappearing_seconds = 86400"), 2);
+}
+
+#[test]
+fn deletes_from_the_phone() {
+    let t = sam_store(); // a (phone chat, 1000), b (private-ID chat, 900), c (private-ID chat, 3000)
+    t.apply(StoreEvent::Message(MessageChange::Reaction { message_id: "a".into(), chat_jid: SAM.into(), sender: "1001".into(), from_me: false, emoji: "👍".into(), at: unix(1001) }));
+    t.apply(StoreEvent::DeleteForMe { chat_jid: SAM_LID.into(), message_id: "a".into(), from_full_sync: false });
+    assert_eq!(t.text("SELECT group_concat(id) FROM messages").as_deref(), Some("b,c"));
+    assert_eq!(t.count("SELECT count(*) FROM reactions"), 0);
+    // Clearing keeps starred messages and newer ones
+    t.apply(StoreEvent::Star { chat_jid: SAM.into(), message_id: "b".into(), starred: true });
+    t.apply(StoreEvent::ClearChat { chat_jid: SAM.into(), until: unix(2000), delete_chat: false, from_full_sync: false });
+    assert_eq!(t.count("SELECT count(*) FROM messages"), 2);
+    // Deleting the chat removes all up to then, and the chats left empty
+    t.apply(StoreEvent::ClearChat { chat_jid: SAM.into(), until: unix(2000), delete_chat: true, from_full_sync: false });
+    assert_eq!(t.text("SELECT group_concat(id) FROM messages").as_deref(), Some("c"));
+    assert_eq!(t.text("SELECT group_concat(jid) FROM chats").as_deref(), Some(SAM_LID));
+    // A delete from the full read only waits until you agree
+    t.apply(StoreEvent::ClearChat { chat_jid: SAM.into(), until: unix(4000), delete_chat: true, from_full_sync: true });
+    assert_eq!(t.count("SELECT count(*) FROM messages"), 1);
+    assert_eq!(t.s.pending_deletes().unwrap(), (1, 1));
+    assert_eq!(t.s.apply_pending_deletes().unwrap(), 1);
+    assert_eq!(t.count("SELECT count(*) FROM messages"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM chats"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM pending_deletes"), 0);
+}
+
+#[test]
+fn labels_on_chats() {
+    let t = sam_store();
+    t.apply(StoreEvent::Label { id: "1".into(), name: "New customer".into(), color: 3, deleted: false });
+    t.apply(StoreEvent::Label { id: "1".into(), name: "Customer".into(), color: 4, deleted: false });
+    t.apply(StoreEvent::ChatLabel { chat_jid: SAM.into(), label_id: "1".into(), on: true });
+    t.apply(StoreEvent::ChatLabel { chat_jid: SAM.into(), label_id: "1".into(), on: true });
+    assert_eq!(t.text("SELECT name || color FROM labels").as_deref(), Some("Customer4"));
+    assert_eq!(t.count("SELECT count(*) FROM chat_labels"), 1);
+    t.apply(StoreEvent::ChatLabel { chat_jid: SAM.into(), label_id: "1".into(), on: false });
+    assert_eq!(t.count("SELECT count(*) FROM chat_labels"), 0);
+}
+
+#[test]
+fn calls_as_whatsapp_reports_them() {
+    let t = sam_store();
+    t.apply(StoreEvent::CallOffer { call_id: "C1".into(), caller: "1001".into(), group_jid: String::new(), video: false, group: false, at: unix(10) });
+    t.apply(StoreEvent::CallOffer { call_id: "C1".into(), caller: "1001".into(), group_jid: String::new(), video: true, group: false, at: unix(11) });
+    t.apply(StoreEvent::CallUpdate { call_id: "C1".into(), outcome: CallOutcome::Accepted, at: unix(12) });
+    t.apply(StoreEvent::CallUpdate { call_id: "C1".into(), outcome: CallOutcome::Ended("timeout".into()), at: unix(20) });
+    t.apply(StoreEvent::CallUpdate { call_id: "C1".into(), outcome: CallOutcome::Ended(String::new()), at: unix(30) });
+    assert_eq!(t.count("SELECT count(*) FROM calls WHERE is_video = 1 AND accepted_at IS NOT NULL"), 1);
+    assert_eq!(t.text("SELECT end_reason FROM calls").as_deref(), Some("timeout"));
+    assert_eq!(t.text("SELECT ended_at FROM calls").as_deref(), Some(db_time(unix(20)).as_str()));
+    t.apply(StoreEvent::CallOffer { call_id: "C2".into(), caller: "1001".into(), group_jid: GROUP.into(), video: false, group: false, at: unix(40) });
+    assert_eq!(t.count("SELECT count(*) FROM calls WHERE is_group = 1"), 1);
+    assert!(t.s.list_calls(None, 20, 0).unwrap().contains("Sam"));
+}
+
+#[test]
+fn group_changes_like_the_go_bridge() {
+    let t = sam_store();
+    t.apply(StoreEvent::Chat { jid: GROUP.into(), name: Some("Old".into()), last_message_time: Some(unix(50)) });
+    t.apply(StoreEvent::GroupChange {
+        group_jid: GROUP.into(),
+        by: "1001".into(),
+        at: unix(100),
+        changes: vec![
+            GroupChangeKind::Name("Trips".into()),
+            GroupChangeKind::Joined(vec!["1001".into(), "2002".into()]),
+            GroupChangeKind::OnlyAdminsSend(true),
+            GroupChangeKind::Disappearing(604800),
+            GroupChangeKind::Disappearing(0),
+        ],
+    });
+    assert_eq!(t.text("SELECT name FROM chats WHERE jid LIKE '%@g.us'").as_deref(), Some("Trips"));
+    assert_eq!(
+        t.text("SELECT group_concat(kind || '=' || detail, '|') FROM group_changes").as_deref(),
+        Some("name=Trips|joined=1001,2002|only admins send=on|disappearing messages=168h0m0s|disappearing messages=0s")
+    );
+    let shown = t.s.group_changes(GROUP).unwrap();
+    assert_eq!(shown.len(), 5);
+    assert!(shown.iter().any(|c| c.change.as_deref() == Some("joined") && c.detail.as_deref().unwrap_or("").contains("Sam")));
 }

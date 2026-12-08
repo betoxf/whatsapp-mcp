@@ -21,7 +21,7 @@ pub use extras::{GroupChange, MediaInfo};
 pub use messages::{ListMessages, Message, MessageContext};
 pub use sql::MAX_LIMIT;
 pub use time::{db_time, local_time, now_db, to_db_time};
-pub use write::{ContactRow, needs_name};
+pub use write::{ContactRow, UNKNOWN_OPTION, needs_name};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

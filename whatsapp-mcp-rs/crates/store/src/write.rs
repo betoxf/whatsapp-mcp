@@ -1,8 +1,9 @@
 //! What the client reports, written the way the Go bridge writes it.
 
 use chrono::{DateTime, Utc};
+use sha2::Digest;
 use rusqlite::{Connection, OptionalExtension, ToSql, named_params, params};
-use wa_types::{MessageChange, MessageRow, Mute, NameSource, ReceiptKind, StoreEvent};
+use wa_types::{CallOutcome, GroupChangeKind, MessageChange, MessageRow, Mute, NameSource, ReceiptKind, StoreEvent};
 
 use crate::time::db_time;
 use crate::{Result, Store};
@@ -45,6 +46,45 @@ impl Store {
         let n = apply_event(&tx, event)?;
         tx.commit()?;
         Ok(n)
+    }
+
+    /// phonestate.go `PendingDeletes`: how many messages, and in how many
+    /// chats, the deletes waiting from the full settings read would remove
+    pub fn pending_deletes(&self) -> Result<(i64, i64)> {
+        Ok(self.conn().query_row(
+            "SELECT count(*), count(DISTINCT m.chat_jid) FROM messages m WHERE EXISTS (
+			SELECT 1 FROM pending_deletes p WHERE
+				(p.kind = 'message' AND p.message_id = m.id AND m.chat_jid IN (SELECT p.chat_jid UNION
+					SELECT b.jid FROM contacts a JOIN contacts b ON b.phone = a.phone WHERE a.jid = p.chat_jid AND a.phone != ''))
+				OR (p.kind IN ('clear', 'delete') AND m.timestamp <= p.until AND (p.kind = 'delete' OR m.starred = 0)
+					AND m.chat_jid IN (SELECT p.chat_jid UNION
+					SELECT b.jid FROM contacts a JOIN contacts b ON b.phone = a.phone WHERE a.jid = p.chat_jid AND a.phone != '')))",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// phonestate.go `ApplyPendingDeletes`: carries out the waiting deletes
+    /// and empties the queue; returns how many messages were removed
+    pub fn apply_pending_deletes(&self) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let all: Vec<(String, String, String, String)> = {
+            let mut stmt = tx.prepare("SELECT kind, chat_jid, COALESCE(message_id, ''), until FROM pending_deletes")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut total = 0;
+        for (kind, chat, id, until) in all {
+            total += if kind == "message" {
+                delete_for_me(&tx, &chat, &id)?
+            } else {
+                let Ok(t) = DateTime::parse_from_str(&until, "%Y-%m-%d %H:%M:%S%:z") else { continue };
+                clear_chat(&tx, &chat, t.with_timezone(&Utc), kind == "delete")?
+            };
+        }
+        tx.execute("DELETE FROM pending_deletes", [])?;
+        tx.commit()?;
+        Ok(total)
     }
 
     /// store.go `StoreChat`: adds a chat or updates it; a name replaces the old
@@ -105,10 +145,168 @@ fn apply_event(conn: &Connection, event: &StoreEvent) -> Result<usize> {
         }
         StoreEvent::ReadUntil { chat_jid, until } => mark_read_until(conn, chat_jid, *until)?,
         StoreEvent::PollOptions { poll_id, chat_jid, names } => save_poll_options(conn, poll_id, chat_jid, names)?,
-        StoreEvent::PollVote { poll_id, chat_jid, voter, options, at } => {
-            save_poll_vote(conn, poll_id, chat_jid, voter, options, *at)?
+        StoreEvent::PollVote { poll_id, chat_jid, voter, hashes, at } => {
+            save_poll_vote(conn, poll_id, chat_jid, voter, hashes, *at)?
         }
+        StoreEvent::MarkedUnread { chat_jid, unread } => conn.execute(
+            &format!("UPDATE chats SET marked_unread = ? WHERE jid IN {PERSON_CHATS}"),
+            params![unread, chat_jid, chat_jid],
+        )?,
+        StoreEvent::Star { chat_jid, message_id, starred } => conn.execute(
+            &format!("UPDATE messages SET starred = ? WHERE id = ? AND chat_jid IN {PERSON_CHATS}"),
+            params![starred, message_id, chat_jid, chat_jid],
+        )?,
+        StoreEvent::DeleteForMe { chat_jid, message_id, from_full_sync } => {
+            if *from_full_sync {
+                queue_pending_delete(conn, "message", chat_jid, message_id, Utc::now())?
+            } else {
+                delete_for_me(conn, chat_jid, message_id)?
+            }
+        }
+        StoreEvent::ClearChat { chat_jid, until, delete_chat, from_full_sync } => {
+            if *from_full_sync {
+                let kind = if *delete_chat { "delete" } else { "clear" };
+                queue_pending_delete(conn, kind, chat_jid, "", *until)?
+            } else {
+                clear_chat(conn, chat_jid, *until, *delete_chat)?
+            }
+        }
+        StoreEvent::Label { id, name, color, deleted } => conn.execute(
+            "INSERT INTO labels VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+		name = excluded.name, color = excluded.color, deleted = excluded.deleted",
+            params![id, name, color, deleted],
+        )?,
+        StoreEvent::ChatLabel { chat_jid, label_id, on } => {
+            if *on {
+                conn.execute("INSERT OR IGNORE INTO chat_labels VALUES (?, ?)", params![chat_jid, label_id])?
+            } else {
+                conn.execute("DELETE FROM chat_labels WHERE chat_jid = ? AND label_id = ?", params![chat_jid, label_id])?
+            }
+        }
+        StoreEvent::Disappearing { chat_jid, seconds } => set_disappearing(conn, chat_jid, *seconds)?,
+        StoreEvent::CallOffer { call_id, caller, group_jid, video, group, at } => {
+            let group = *group || !group_jid.is_empty();
+            conn.execute(
+                "INSERT INTO calls (call_id, caller, group_jid, is_video, is_group, offered_at)
+			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET
+			is_video = max(calls.is_video, excluded.is_video), is_group = max(calls.is_group, excluded.is_group)",
+                params![call_id, caller, group_jid, video, group, db_time(*at)],
+            )?
+        }
+        StoreEvent::CallUpdate { call_id, outcome, at } => {
+            let (column, reason) = match outcome {
+                CallOutcome::Accepted => ("accepted_at", ""),
+                CallOutcome::Rejected => ("rejected_at", ""),
+                CallOutcome::Ended(r) => ("ended_at", r.as_str()),
+            };
+            conn.execute(
+                &format!(
+                    "UPDATE calls SET {column} = COALESCE({column}, ?), end_reason = COALESCE(NULLIF(?, ''), end_reason) WHERE call_id = ?"
+                ),
+                params![db_time(*at), reason, call_id],
+            )?
+        }
+        StoreEvent::GroupChange { group_jid, by, at, changes } => save_group_changes(conn, group_jid, by, *at, changes)?,
     })
+}
+
+// --- What you do on your phone (phonestate.go) ---
+
+fn set_disappearing(conn: &Connection, chat: &str, seconds: u32) -> Result<usize> {
+    Ok(conn.execute(
+        &format!("UPDATE chats SET disappearing_seconds = ? WHERE jid IN {PERSON_CHATS}"),
+        params![seconds, chat, chat],
+    )?)
+}
+
+/// phonestate.go `deleteMessagesWhere`: removes messages and what hangs off them.
+/// `args` binds `where`.
+fn delete_messages_where(conn: &Connection, filter: &str, args: &[&dyn ToSql]) -> Result<usize> {
+    for (table, id_col) in [("reactions", "message_id"), ("poll_options", "poll_id"), ("poll_votes", "poll_id")] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE ({id_col}, chat_jid) IN (SELECT id, chat_jid FROM messages WHERE {filter})"),
+            args,
+        )?;
+    }
+    Ok(conn.execute(&format!("DELETE FROM messages WHERE {filter}"), args)?)
+}
+
+/// phonestate.go `DeleteForMe`: a message you deleted for yourself on another device
+fn delete_for_me(conn: &Connection, chat: &str, id: &str) -> Result<usize> {
+    delete_messages_where(conn, &format!("id = ? AND chat_jid IN {PERSON_CHATS}"), &[&id, &chat, &chat])
+}
+
+/// phonestate.go `ClearChat`: removes a chat's messages up to a time, as
+/// WhatsApp does when you clear it (starred messages stay). Deleting the chat
+/// removes all of them up to that time, and the chat itself if nothing newer
+/// is left.
+fn clear_chat(conn: &Connection, chat: &str, until: DateTime<Utc>, delete_chat: bool) -> Result<usize> {
+    let mut filter = format!("chat_jid IN {PERSON_CHATS} AND timestamp <= ?");
+    if !delete_chat {
+        filter.push_str(" AND starred = 0");
+    }
+    let t = db_time(until);
+    let n = delete_messages_where(conn, &filter, &[&chat, &chat, &t])?;
+    if delete_chat {
+        conn.execute(
+            &format!(
+                "DELETE FROM chats WHERE jid IN {PERSON_CHATS}
+		AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = chats.jid)"
+            ),
+            params![chat, chat],
+        )?;
+        conn.execute("DELETE FROM chat_labels WHERE chat_jid NOT IN (SELECT jid FROM chats)", [])?;
+    }
+    Ok(n)
+}
+
+/// phonestate.go `QueuePendingDelete`: a delete found by a full read of your
+/// settings may be old, so it waits until you agree (see `apply_pending_deletes`)
+fn queue_pending_delete(conn: &Connection, kind: &str, chat: &str, id: &str, until: DateTime<Utc>) -> Result<usize> {
+    Ok(conn.execute("INSERT INTO pending_deletes VALUES (?, ?, ?, ?)", params![kind, chat, id, db_time(until)])?)
+}
+
+/// A duration as Go's time.Duration.String writes whole seconds ("24h0m0s")
+fn go_duration(secs: u32) -> String {
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    if h > 0 {
+        format!("{h}h{m}m{s}s")
+    } else if m > 0 {
+        format!("{m}m{s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// extras.go `handleGroupInfo`: one group_changes row per change; a new name
+/// also renames the chat, and a disappearing timer is kept on the chat
+fn save_group_changes(conn: &Connection, group: &str, by: &str, at: DateTime<Utc>, changes: &[GroupChangeKind]) -> Result<usize> {
+    let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
+    let mut n = 0;
+    for c in changes {
+        let (kind, detail) = match c {
+            GroupChangeKind::Name(name) => {
+                if !name.is_empty() {
+                    conn.execute("UPDATE chats SET name = ? WHERE jid = ?", params![name, group])?;
+                }
+                ("name", name.clone())
+            }
+            GroupChangeKind::Description(d) => ("description", d.clone()),
+            GroupChangeKind::Joined(u) => ("joined", u.join(",")),
+            GroupChangeKind::Left(u) => ("left", u.join(",")),
+            GroupChangeKind::MadeAdmin(u) => ("made admin", u.join(",")),
+            GroupChangeKind::NoLongerAdmin(u) => ("no longer admin", u.join(",")),
+            GroupChangeKind::OnlyAdminsSend(b) => ("only admins send", on_off(*b)),
+            GroupChangeKind::OnlyAdminsEditInfo(b) => ("only admins edit info", on_off(*b)),
+            GroupChangeKind::Disappearing(secs) => {
+                set_disappearing(conn, group, *secs)?;
+                ("disappearing messages", go_duration(*secs))
+            }
+            GroupChangeKind::Deleted => ("deleted", String::new()),
+        };
+        n += conn.execute("INSERT INTO group_changes VALUES (?, ?, ?, ?, ?)", params![group, db_time(at), by, kind, detail])?;
+    }
+    Ok(n)
 }
 
 pub(crate) fn store_chat(conn: &Connection, jid: &str, name: &str, last: Option<DateTime<Utc>>) -> Result<()> {
@@ -519,28 +717,46 @@ fn poll_chat(conn: &Connection, poll_id: &str, chat: &str) -> Result<String> {
     Ok(chat.to_string())
 }
 
+/// Shown for a vote whose option this computer cannot name
+pub const UNKNOWN_OPTION: &str = "(an option this computer does not know)";
+
 /// extras.go `SavePollVote`: a person's latest vote; no options withdraws it.
-/// Saved as a JSON list of option names, written like Go's encoding/json.
+/// The options are named from the poll's saved option names (WhatsApp sends
+/// SHA-256 hashes of them). Saved as a JSON list, written like Go's encoding/json.
 fn save_poll_vote(
     conn: &Connection,
     poll_id: &str,
     chat: &str,
     voter: &str,
-    options: &[String],
+    hashes: &[Vec<u8>],
     at: DateTime<Utc>,
 ) -> Result<usize> {
     let chat = poll_chat(conn, poll_id, chat)?;
-    if options.is_empty() {
+    if hashes.is_empty() {
         return Ok(conn.execute(
             "DELETE FROM poll_votes WHERE poll_id = ? AND chat_jid = ? AND voter = ?",
             params![poll_id, chat, voter],
         )?);
     }
+    let mut stmt = conn.prepare("SELECT name FROM poll_options WHERE poll_id = ? AND chat_jid = ? ORDER BY idx")?;
+    let names: Vec<String> = stmt.query_map(params![poll_id, chat], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut chosen: Vec<String> = Vec::new();
+    for name in &names {
+        let h = sha2::Sha256::digest(name.as_bytes());
+        for want in hashes {
+            if h.as_slice() == want.as_slice() {
+                chosen.push(name.clone());
+            }
+        }
+    }
+    if chosen.is_empty() {
+        chosen.push(UNKNOWN_OPTION.to_string());
+    }
     Ok(conn.execute(
         "INSERT INTO poll_votes VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(poll_id, chat_jid, voter) DO UPDATE SET options = excluded.options, at = excluded.at
 		WHERE excluded.at >= poll_votes.at",
-        params![poll_id, chat, voter, go_json(options), db_time(at)],
+        params![poll_id, chat, voter, go_json(&chosen), db_time(at)],
     )?)
 }
 

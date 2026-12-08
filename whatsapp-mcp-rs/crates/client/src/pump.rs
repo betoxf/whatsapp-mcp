@@ -8,20 +8,20 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
-use wa_types::{MessageChange, NameSource, ReceiptKind, StoreEvent};
+use wa_types::{CallOutcome, GroupChangeKind, MessageChange, NameSource, ReceiptKind, StoreEvent};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::LazyHistorySync;
 use whatsapp_rust::wacore::store::traits::{MsgSecretEntry, MsgSecretStore};
-use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
+use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
+use whatsapp_rust::wacore::types::call::CallAction;
+use whatsapp_rust::wacore::types::presence::{ChatActivity, PresenceStatus};
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::{AppStateResyncMode, MessageSecret, PollVoteCiphertext, Server, Timestamp, WAPatchName};
 
 use crate::Shared;
+use crate::presence;
 use crate::convert::{self, Origin};
-
-/// Shown for a vote whose option this computer cannot name.
-pub(crate) const UNKNOWN_OPTION: &str = "(an option this computer does not know)";
 
 /// Marks that the one-time full read of chat settings (mute, archive, pin,
 /// read marks) is done, like the Go bridge's `chat_state_synced` meta key.
@@ -29,8 +29,6 @@ const SETTINGS_SYNCED: &str = "wa-client-settings-synced";
 
 #[derive(Default)]
 pub(crate) struct State {
-    /// Poll ID -> option names, for polls seen or sent while running
-    poll_names: Mutex<HashMap<String, Vec<String>>>,
     /// Poll ID -> (creator, secret) for polls this computer sent
     own_polls: Mutex<HashMap<String, (Jid, [u8; 32])>>,
     /// Last push name sent to the store per JID
@@ -40,6 +38,10 @@ pub(crate) struct State {
     /// Groups whose name was looked up this run
     named_groups: Mutex<HashSet<String>>,
     settings_sync_started: std::sync::atomic::AtomicBool,
+    /// Typing and online status while a watch runs
+    pub(crate) presence: Mutex<presence::Watch>,
+    /// Answers to group, person and blocklist questions, for 10 minutes
+    pub(crate) lookups: crate::lookups::Cache,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -124,14 +126,98 @@ async fn handle(shared: &Arc<Shared>, event: &Event) {
                 .await;
         }
         Event::MarkChatAsReadUpdate(u) => {
+            let chat_jid = u.jid.to_non_ad_string();
             if u.action.read != Some(true) {
-                return; // "mark as unread" has no StoreEvent yet
+                shared.emit(StoreEvent::MarkedUnread { chat_jid, unread: true }).await;
+                return;
             }
-            let last = u.action.message_range.as_option().and_then(|r| r.last_message_timestamp).unwrap_or(0);
-            let until = if last > 0 { DateTime::from_timestamp(last, 0) } else { None };
+            let last = u.action.message_range.as_option().and_then(|r| r.last_message_timestamp);
+            shared.emit(StoreEvent::ReadUntil { chat_jid, until: range_end(last, u.timestamp) }).await;
+        }
+        Event::StarUpdate(u) => {
             shared
-                .emit(StoreEvent::ReadUntil { chat_jid: u.jid.to_non_ad_string(), until: until.unwrap_or_else(|| time_of(u.timestamp)) })
+                .emit(StoreEvent::Star {
+                    chat_jid: u.chat_jid.to_non_ad_string(),
+                    message_id: u.message_id.clone(),
+                    starred: u.action.starred.unwrap_or_default(),
+                })
                 .await;
+        }
+        Event::DeleteMessageForMeUpdate(u) => {
+            shared
+                .emit(StoreEvent::DeleteForMe {
+                    chat_jid: u.chat_jid.to_non_ad_string(),
+                    message_id: u.message_id.clone(),
+                    from_full_sync: u.from_full_sync,
+                })
+                .await;
+        }
+        Event::ClearChatUpdate(u) => {
+            let last = u.action.message_range.as_option().and_then(|r| r.last_message_timestamp);
+            shared
+                .emit(StoreEvent::ClearChat {
+                    chat_jid: u.jid.to_non_ad_string(),
+                    until: range_end(last, u.timestamp),
+                    delete_chat: false,
+                    from_full_sync: u.from_full_sync,
+                })
+                .await;
+        }
+        Event::DeleteChatUpdate(u) => {
+            let last = u.action.message_range.as_option().and_then(|r| r.last_message_timestamp);
+            shared
+                .emit(StoreEvent::ClearChat {
+                    chat_jid: u.jid.to_non_ad_string(),
+                    until: range_end(last, u.timestamp),
+                    delete_chat: true,
+                    from_full_sync: u.from_full_sync,
+                })
+                .await;
+        }
+        Event::LabelEditUpdate(u) => {
+            shared
+                .emit(StoreEvent::Label {
+                    id: u.label_id.clone(),
+                    name: u.action.name.clone().unwrap_or_default(),
+                    color: u.action.color.unwrap_or_default(),
+                    deleted: u.action.deleted.unwrap_or_default(),
+                })
+                .await;
+        }
+        Event::LabelAssociationUpdate(u) => {
+            shared
+                .emit(StoreEvent::ChatLabel {
+                    chat_jid: u.chat_jid.to_non_ad_string(),
+                    label_id: u.label_id.clone(),
+                    on: u.action.labeled.unwrap_or_default(),
+                })
+                .await;
+        }
+        Event::IncomingCall(c) => call(shared, c).await,
+        Event::MissedCall(m) => {
+            // An offer that rang while this computer was offline
+            shared
+                .emit(StoreEvent::CallOffer {
+                    call_id: m.call_id.clone(),
+                    caller: m.from.user.to_string(),
+                    group_jid: String::new(),
+                    video: false,
+                    group: false,
+                    at: time_of(m.timestamp),
+                })
+                .await;
+        }
+        Event::ChatPresence(p) => {
+            let state = match p.state {
+                ChatActivity::Typing => "typing",
+                ChatActivity::RecordingAudio => "recording",
+                _ => "",
+            };
+            presence::note_typing(&shared.state.presence, &p.source.chat.to_non_ad_string(), state);
+        }
+        Event::Presence(p) => {
+            let last_seen = p.last_seen.map(time_of);
+            presence::note_online(&shared.state.presence, &p.from.user, p.status == PresenceStatus::Available, last_seen);
         }
         Event::ContactUpdate(u) => {
             let name = u
@@ -157,12 +243,15 @@ async fn handle(shared: &Arc<Shared>, event: &Event) {
             }
         }
         Event::GroupUpdate(u) => {
+            let group_jid = u.group_jid.to_non_ad_string();
             if let GroupNotificationAction::Subject { subject, .. } = &*u.action
                 && !subject.is_empty()
             {
-                shared
-                    .emit(StoreEvent::Chat { jid: u.group_jid.to_non_ad_string(), name: Some(subject.clone()), last_message_time: None })
-                    .await;
+                shared.emit(StoreEvent::Chat { jid: group_jid.clone(), name: Some(subject.clone()), last_message_time: None }).await;
+            }
+            if let Some(change) = group_change(&u.action) {
+                let by = u.participant_pn.as_ref().or(u.participant.as_ref()).map(|j| j.user.to_string()).unwrap_or_default();
+                shared.emit(StoreEvent::GroupChange { group_jid, by, at: time_of(u.timestamp), changes: vec![change] }).await;
             }
         }
         Event::BusinessStatusUpdate(u) => {
@@ -188,6 +277,72 @@ async fn lid_phone(shared: &Shared, lid_jid: &str, phone: &str) {
         return;
     }
     shared.emit(StoreEvent::LidPhone { lid, phone }).await;
+}
+
+/// phonestate.go `rangeEnd`: the newest message a clear or read covered, or
+/// when it happened
+fn range_end(last_message_seconds: Option<i64>, at: Timestamp) -> DateTime<Utc> {
+    last_message_seconds.filter(|s| *s > 0).and_then(|s| DateTime::from_timestamp(s, 0)).unwrap_or_else(|| time_of(at))
+}
+
+/// The people of a group change, by phone number when WhatsApp gives it
+fn people(list: &[GroupParticipantInfo]) -> Vec<String> {
+    list.iter().map(|p| p.phone_number.as_ref().unwrap_or(&p.jid).user.to_string()).collect()
+}
+
+/// extras.go `handleGroupInfo`: what a group notification changed, if it is
+/// one of the changes kept
+fn group_change(action: &GroupNotificationAction) -> Option<GroupChangeKind> {
+    Some(match action {
+        GroupNotificationAction::Subject { subject, .. } => GroupChangeKind::Name(subject.clone()),
+        GroupNotificationAction::Description { description, .. } => {
+            GroupChangeKind::Description(description.clone().unwrap_or_default())
+        }
+        GroupNotificationAction::Add { participants, .. } => GroupChangeKind::Joined(people(participants)),
+        GroupNotificationAction::Remove { participants, .. } => GroupChangeKind::Left(people(participants)),
+        GroupNotificationAction::Promote { participants, .. } => GroupChangeKind::MadeAdmin(people(participants)),
+        GroupNotificationAction::Demote { participants, .. } => GroupChangeKind::NoLongerAdmin(people(participants)),
+        GroupNotificationAction::Announce => GroupChangeKind::OnlyAdminsSend(true),
+        GroupNotificationAction::NotAnnounce => GroupChangeKind::OnlyAdminsSend(false),
+        GroupNotificationAction::Locked { .. } => GroupChangeKind::OnlyAdminsEditInfo(true),
+        GroupNotificationAction::Unlocked => GroupChangeKind::OnlyAdminsEditInfo(false),
+        GroupNotificationAction::Ephemeral { expiration, .. } => GroupChangeKind::Disappearing(*expiration),
+        GroupNotificationAction::Delete { .. } => GroupChangeKind::Deleted,
+        _ => return None,
+    })
+}
+
+/// extras.go `handleCallEvent`: calls as WhatsApp reports them
+async fn call(shared: &Shared, c: &whatsapp_rust::wacore::types::call::IncomingCall) {
+    let at = c.timestamp.map(time_of).unwrap_or_else(Utc::now);
+    let caller = |creator: &Jid| if creator.user.is_empty() { c.from.user.to_string() } else { creator.user.to_string() };
+    let event = match &c.action {
+        CallAction::Offer { call_id, call_creator, caller_pn, is_video, group_jid, .. } => StoreEvent::CallOffer {
+            call_id: call_id.clone(),
+            caller: caller_pn.as_ref().map(|p| p.user.to_string()).unwrap_or_else(|| caller(call_creator)),
+            group_jid: group_jid.as_ref().map(|g| g.to_non_ad_string()).unwrap_or_default(),
+            video: *is_video,
+            group: false,
+            at,
+        },
+        CallAction::OfferNotice { call_id, call_creator, is_video, is_group } => StoreEvent::CallOffer {
+            call_id: call_id.clone(),
+            caller: caller(call_creator),
+            group_jid: String::new(),
+            video: *is_video,
+            group: *is_group,
+            at,
+        },
+        CallAction::Accept { call_id, .. } => StoreEvent::CallUpdate { call_id: call_id.clone(), outcome: CallOutcome::Accepted, at },
+        CallAction::Reject { call_id, .. } => StoreEvent::CallUpdate { call_id: call_id.clone(), outcome: CallOutcome::Rejected, at },
+        CallAction::Terminate { call_id, reason, .. } => StoreEvent::CallUpdate {
+            call_id: call_id.clone(),
+            outcome: CallOutcome::Ended(reason.clone().unwrap_or_default()),
+            at,
+        },
+        _ => return,
+    };
+    shared.emit(event).await;
 }
 
 /// The phone number user part for a JID, from the JID itself or its
@@ -270,7 +425,11 @@ fn name_group(shared: &Arc<Shared>, group: &Jid) {
 /// the message, a poll's option names, and for your own messages that you
 /// have read the chat up to then.
 async fn apply(shared: &Shared, origin: &Origin, msg: &wa::Message, with_chat: bool) -> bool {
+    let timer = convert::disappearing(msg);
     let Some(change) = convert::message_change(origin, msg, &shared.own_ids()) else {
+        if let Some(seconds) = timer {
+            shared.emit(StoreEvent::Disappearing { chat_jid: origin.chat_jid.clone(), seconds }).await;
+        }
         return false;
     };
     let stored = matches!(change, MessageChange::Store(_));
@@ -280,9 +439,11 @@ async fn apply(shared: &Shared, origin: &Origin, msg: &wa::Message, with_chat: b
             .await;
     }
     shared.emit(StoreEvent::Message(change)).await;
+    if let Some(seconds) = timer {
+        shared.emit(StoreEvent::Disappearing { chat_jid: origin.chat_jid.clone(), seconds }).await;
+    }
     if stored {
         if let Some(names) = convert::poll_options(msg) {
-            lock(&shared.state.poll_names).insert(origin.id.clone(), names.clone());
             shared.emit(StoreEvent::PollOptions { poll_id: origin.id.clone(), chat_jid: origin.chat_jid.clone(), names }).await;
         }
         if origin.from_me && with_chat {
@@ -331,14 +492,6 @@ async fn poll_secret(shared: &Shared, poll_id: &str, chat: &Jid, creator: &Jid) 
     None
 }
 
-fn names_or_unknown(names: Option<&Vec<String>>, hashes: &[Vec<u8>]) -> Vec<String> {
-    if hashes.is_empty() {
-        return Vec::new(); // the vote was withdrawn
-    }
-    let chosen = names.map(|n| convert::names_for_hashes(n, hashes)).unwrap_or_default();
-    if chosen.is_empty() { vec![UNKNOWN_OPTION.to_string()] } else { chosen }
-}
-
 /// Decrypts a live vote and sends the option names it picked.
 async fn poll_vote(shared: &Shared, origin: &Origin, chat: &Jid, voter: &Jid, msg: &wa::Message) {
     let Some(update) = msg.get_base_message().poll_update_message.as_option() else {
@@ -384,13 +537,12 @@ async fn poll_vote(shared: &Shared, origin: &Origin, chat: &Jid, voter: &Jid, ms
             return;
         }
     };
-    let options = names_or_unknown(lock(&shared.state.poll_names).get(&poll_id), &hashes);
     shared
         .emit(StoreEvent::PollVote {
             poll_id,
             chat_jid: origin.chat_jid.clone(),
             voter: origin.sender.clone(),
-            options,
+            hashes,
             at: origin.time,
         })
         .await;
@@ -496,7 +648,6 @@ async fn history_conversation(shared: &Shared, conv: &wa::Conversation, own_user
                 .await;
         }
         if !wmi.poll_updates.is_empty() {
-            let names = convert::poll_options(msg);
             for u in &wmi.poll_updates {
                 let (voter, _) = history_actor(u.poll_update_message_key.as_option(), &chat_jid, own_user);
                 let hashes = u.vote.as_option().map(|v| v.selected_options.clone()).unwrap_or_default();
@@ -506,7 +657,7 @@ async fn history_conversation(shared: &Shared, conv: &wa::Conversation, own_user
                         poll_id: origin.id.clone(),
                         chat_jid: chat_jid.clone(),
                         voter,
-                        options: names_or_unknown(names.as_ref(), &hashes),
+                        hashes,
                         at,
                     })
                     .await;
@@ -540,12 +691,10 @@ pub(crate) async fn remember_own_poll(
     result: &SendResult,
     creator: &Jid,
     secret: MessageSecret,
-    names: &[String],
 ) {
     let id = result.message_id.to_string();
     let bytes = secret.into_bytes();
     lock(&shared.state.own_polls).insert(id.clone(), (creator.to_non_ad(), bytes));
-    lock(&shared.state.poll_names).insert(id.clone(), names.to_vec());
     let entry = MsgSecretEntry::new(&result.to.to_non_ad(), &creator.to_non_ad(), &id, bytes, 0, Utc::now().timestamp());
     if let Err(e) = shared.backend.put_msg_secrets(vec![entry]).await {
         log::warn!("could not save a poll's secret; votes after a restart cannot be read: {e}");
@@ -584,15 +733,6 @@ fn start_settings_sync(shared: &Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unknown_option_fallback_and_withdrawn_vote() {
-        let names = vec!["A".to_string(), "B".to_string()];
-        let b = whatsapp_rust::wacore::poll::compute_option_hash("B").to_vec();
-        assert_eq!(names_or_unknown(Some(&names), std::slice::from_ref(&b)), vec!["B"]);
-        assert_eq!(names_or_unknown(None, &[b]), vec![UNKNOWN_OPTION]);
-        assert!(names_or_unknown(Some(&names), &[]).is_empty());
-    }
 
     #[test]
     fn history_actors() {

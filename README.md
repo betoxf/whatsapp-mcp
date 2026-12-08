@@ -8,7 +8,7 @@
   <p><strong>Your WhatsApp, ready for your agent.</strong></p>
   <p>An MCP server that lets Claude, Cursor and other agents search your chats, read photos and documents, and send messages and files from your own WhatsApp account. It signs in as a linked device and keeps your messages in a local database on your computer.</p>
 
-  <p><strong>🦀 Rewritten in Rust.</strong> It's now one 18 MB program: download it and run it, with no Go, Python or uv to install. It starts in 40 ms instead of 290 ms, answers 3 to 14 times faster and uses about 20 MB of memory instead of over 90 MB. <a href="#install">Install it</a>. The original Go + Python version is still here for the few tools the Rust one doesn't have yet.</p>
+  <p><strong>🦀 Rewritten in Rust.</strong> It's now one 18 MB program: download it and run it, with no Go, Python or uv to install. It starts in 40 ms instead of 290 ms, answers 3 to 14 times faster and uses about 20 MB of memory instead of over 90 MB. <a href="#install">Install it</a>. It has every tool the original Go + Python version has, which is still here too.</p>
 
   <p>
     <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT license"></a>
@@ -97,9 +97,8 @@ claude mcp add whatsapp -- ~/whatsapp-mcp/whatsapp-mcp
 ```
 
 It keeps its data in a `store` folder next to the program and sends files only from the `outbox` folder beside it.
-The same [settings](#settings) apply. Not in the Rust version yet: `get_group_info`, `get_contact_info`,
-`list_blocked_contacts`, typing in `wait_for_reply`, calls, labels and stars; use the Go + Python version below if you
-need them. To build it yourself instead: `cd whatsapp-mcp-rs && cargo build --release`. More in
+The same [settings](#settings) apply. Deletes you made on your phone before linking wait until you run
+`./whatsapp-mcp phone-deletes` (it says how many) and `./whatsapp-mcp phone-deletes --apply`. To build it yourself instead: `cd whatsapp-mcp-rs && cargo build --release`. More in
 [whatsapp-mcp-rs](whatsapp-mcp-rs/README.md).
 
 ### Go + Python version
