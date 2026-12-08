@@ -99,7 +99,12 @@ pub struct App {
 }
 
 async fn serve(store_dir: PathBuf) -> Result<()> {
-    let store = Arc::new(Store::open(store_dir.join("messages.db"))?);
+    // WHATSAPP_MESSAGES_DB keeps the history in another messages.db (the Go
+    // bridge's, say); never run both programs on one database at once
+    let db_path = std::env::var_os("WHATSAPP_MESSAGES_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store_dir.join("messages.db"));
+    let store = Arc::new(Store::open(&db_path)?);
     let reads = match std::env::var_os("WHATSAPP_READ_DB") {
         Some(path) => Arc::new(Store::open_read_only(path)?),
         None => store.clone(),
@@ -125,11 +130,45 @@ async fn serve(store_dir: PathBuf) -> Result<()> {
         }
     });
 
-    // Connect in the background so the MCP client gets its tools at once
+    // Connect in the background so the MCP client gets its tools at once.
+    // Every Claude session starts its own copy, but one WhatsApp login can
+    // only be connected once: the first copy holds a lock and connects; the
+    // others read the database and take over when the holder exits.
     let connecting = app.clone();
+    let lock_path = store_dir.join("connection.lock");
     tokio::spawn(async move {
+        let lock = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) => {
+                *connecting.client_error.write().await = format!("could not open {}: {e}", lock_path.display());
+                return;
+            }
+        };
+        let mut waiting = false;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !waiting {
+                        tracing::info!("another copy holds the WhatsApp connection; waiting for it");
+                        *connecting.client_error.write().await = "Another whatsapp-mcp (another Claude session) holds the WhatsApp connection. \
+                            This one can read messages but not send; it takes over when that session ends."
+                            .into();
+                        waiting = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    *connecting.client_error.write().await = format!("could not lock {}: {e}", lock_path.display());
+                    return;
+                }
+            }
+        }
         let cfg = ClientConfig { store_dir };
-        match WaClient::connect(&cfg, tx).await {
+        let result = WaClient::connect(&cfg, tx).await;
+        // Held for as long as this copy runs
+        std::mem::forget(lock);
+        match result {
             Ok(client) => {
                 *connecting.client.write().await = Some(client);
                 tracing::info!("connected to WhatsApp");

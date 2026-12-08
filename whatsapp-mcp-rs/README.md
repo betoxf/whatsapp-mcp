@@ -13,6 +13,11 @@ whatsapp-mcp                       # run as the MCP server
 
 - Data goes in `--store DIR`, `WHATSAPP_STORE_DIR`, or a `store` folder next to
   the program; files are sent from the `outbox` folder beside it.
+- `WHATSAPP_MESSAGES_DB=path/to/messages.db` keeps the history in another
+  database, such as the Go bridge's (never run both programs on it at once).
+- Each MCP client session starts its own copy, but a login connects only once:
+  the first copy holds `store/connection.lock` and connects; the others read
+  and can't send, and one takes over when the holder ends.
 - `WHATSAPP_READ_DB=path/to/messages.db` makes the tools read another database
   (read-only), for comparing with the Python server.
 - The same settings as today: `WHATSAPP_READ_ONLY`, `WHATSAPP_ALLOWED_RECIPIENTS`,
