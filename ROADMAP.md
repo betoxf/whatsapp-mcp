@@ -14,6 +14,8 @@ What comes next, from a review (December 2026) of every open issue in [lharries/
 - Times stored in UTC, with a one-time rewrite of older databases and a backup first (lharries#146).
 - One row per chat with its real last message; `get_contact_chats` returns each chat once (lharries#282).
 - Indexes, WAL, upserts and versioned migrations for older databases (lharries#39, #278, #286).
+- What needs you: tags and replies, read receipts, muted/archived/pinned chats, unread chats, calls, reactions, poll votes, group changes, stars, labels, forwarded/view-once/disappearing; `wait_for_reply`; phone-side deletes followed (lharries#147 partly).
+- Attachments named with their length; `transcribe_media` with your own command (lharries#84, #289).
 - Real names instead of long numbers: a `contacts` table from the phone's address book, business names and profile names (marked `~`, as WhatsApp does), private IDs (LID) linked to their phone number, kept current on contact and name changes (lharries#9, #48, #66 partly).
 
 ## Next: correctness (bugs people hit every day)
@@ -30,7 +32,6 @@ What comes next, from a review (December 2026) of every open issue in [lharries/
 - Fetch older messages for a chat (fix `requestHistorySync`, lharries#85).
 - Structured JSON output (lharries#41) and accent-insensitive full-text search (FTS5).
 - List groups and members; status tool ("my number", connected or not).
-- Voice-note transcription, opt-in (lharries#84, #289).
 - One-click install (MCPB) and prebuilt bridges (lharries#87); CI with the Go and Python tests (lharries#149).
 
 ## Not planned

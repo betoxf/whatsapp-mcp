@@ -46,9 +46,13 @@ database, so an existing install [moves over](#moving-over-from-lharrieswhatsapp
 | --- | --- |
 | Connects today | whatsmeow is current, so WhatsApp no longer refuses the bridge with `Client outdated (405)`. |
 | Reads everything | Text, captions, locations, contacts, polls, stickers, and disappearing, view-once and edited messages, live and from history. |
+| Real names | Senders show as "Name (phone)" from your address book, business names and profile names (marked `~`, as WhatsApp does), also behind WhatsApp's private IDs. |
+| Knows what needs you | Tags and replies to you, unread chats, read receipts on your messages, muted, archived and pinned chats, calls, reactions and poll votes. |
+| Follows your phone | Messages and chats you delete or clear on your phone are removed here too; stars and labels match. |
+| Waits for an answer | `wait_for_reply` returns as soon as someone answers, within the conversation. |
 | Sees what it sent | Messages your agent sends are saved too, with their ID, so it can quote and follow up on them. |
 | Keeps edits and deletes | An edit replaces the text and a delete removes it, but only when the person who wrote the message made it. |
-| Opens media | Photos, videos, voice notes and documents download to a file the agent can open. |
+| Opens media | Each message says what it carries ("voice note 1:15", a document's name), so the agent decides what to download, look at or transcribe. |
 | Sends files and voice | Images, videos and documents, and any audio as a playable voice message (ffmpeg converts it). |
 | Correct times | Times are stored in UTC and shown in your time zone, so "after Monday 9 AM" means what you think. |
 | Fast lists | Indexes and one row per chat: listing chats or a chat's history takes milliseconds on tens of thousands of messages. |
@@ -164,14 +168,21 @@ it wants to send, your MCP client asks you first, unless you have told it not to
 | Tool | What it does |
 | --- | --- |
 | `search_contacts` | Find people by name or phone number. |
-| `list_chats` | Chats with their last message, newest first or by name. |
+| `list_chats` | Chats with their last message, unread count, and whether they are muted, archived or pinned. Filters by unread, muted, archived, label, groups or people. |
 | `get_chat` | One chat by its JID. |
 | `get_direct_chat_by_contact` | The one-to-one chat with a phone number. |
 | `get_contact_chats` | Every chat, group or direct, that a person is in. |
-| `list_messages` | Messages by chat, sender, words in them, or time (`after` and `before` take ISO-8601; a time with no zone is your computer's). Optionally with the messages around each one. |
+| `list_messages` | Messages by chat, sender, words in them, time (`after` and `before` take ISO-8601; a time with no zone is your computer's) or starred. Optionally with the messages around each one. They show reactions, poll votes, read receipts, tags and forwards. |
+| `list_mentions` | Messages that tag you or reply to you, newest first. |
+| `wait_for_reply` | Waits up to 10 minutes for someone to answer in a chat. With `watch_typing` and `WHATSAPP_ALLOW_ONLINE=1`, also says if they are typing. |
+| `list_calls` | Voice and video calls: who, when, answered or not. |
+| `get_group_info` | A group's members, admins, description, settings and recent changes. |
+| `get_contact_info` | A person's about text, profile picture and whether you blocked them. |
+| `list_blocked_contacts` | The people you blocked. |
 | `get_message_context` | The messages before and after one message. |
 | `get_last_interaction` | The latest message with a person. |
 | `download_media` | Saves a message's photo, video, audio, sticker or document, and returns its path. |
+| `transcribe_media` | Writes down what a voice note, audio or video says, with the command you set in `WHATSAPP_TRANSCRIBE_COMMAND`. |
 | `send_message` | Sends text to a phone number or a group JID. |
 | `send_file` | Sends an image, video, document or raw audio from the outbox. |
 | `send_audio_message` | Sends audio from the outbox as a voice message, converting it with ffmpeg when it isn't Ogg Opus. |
@@ -189,6 +200,8 @@ uses the same values.
 | `WHATSAPP_READ_ONLY` | off | `1` refuses every send. The agent can only read and search. |
 | `WHATSAPP_ALLOWED_RECIPIENTS` | anyone | Comma-separated phone numbers or JIDs. Sends to anyone else are refused. |
 | `WHATSAPP_MEDIA_ROOTS` | `whatsapp-bridge/outbox` | Folders files may be sent from, as a PATH-style list (`:` on macOS and Linux, `;` on Windows). |
+| `WHATSAPP_TRANSCRIBE_COMMAND` | none | A command that prints the transcript of the file given as its last argument, for `transcribe_media`. It decides where the audio goes. |
+| `WHATSAPP_ALLOW_ONLINE` | off | `1` lets `wait_for_reply` watch typing. That shows you online to your contacts while it waits, and your phone may hold notifications. |
 | `WHATSAPP_BRIDGE_PORT` | `8080` | Port of the bridge's local API. |
 | `WHATSAPP_BRIDGE_TOKEN` | the token in `whatsapp-bridge/store/.bridge-token` | Only needed when the bridge and the MCP server don't share a folder. |
 
@@ -305,9 +318,16 @@ Only if your MCP client lets it. Keep approval on for `send_message`, `send_file
 **Does it see messages from before I linked it?**
 It sees what WhatsApp shares with a new linked device, usually recent history, and everything from then on.
 
-**Why do some senders show as a long number?**
-WhatsApp now hides some phone numbers behind private IDs. Matching those to names is next on the
-[roadmap](ROADMAP.md).
+**Why do some senders still show as a number?**
+WhatsApp hides some phone numbers behind private IDs. The bridge matches them to your address book, business names
+and the names people give themselves (shown with `~`). A number stays when WhatsApp has shared no name for it.
+
+**Does it get WhatsApp's voice-note transcripts?**
+No. WhatsApp makes them on your phone and doesn't share them with linked devices. Use `transcribe_media` with a
+command of your choice, or `download_media` and your own tools.
+
+**Are unread counts, tags and calls complete?**
+They start when you update the bridge. Older messages count as read and have no tag or receipt data.
 
 **Why Go and Python?**
 whatsmeow, the most complete WhatsApp library, is Go. The MCP side is Python because it only reads a database and
