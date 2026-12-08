@@ -4,8 +4,25 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Convert audio to voice notes in-process (to_voice_note) instead of with
+# ffmpeg. Builds libopus from source: needs cmake and a C compiler.
+native-voice = ["dep:opus", "dep:ogg", "dep:symphonia", "dep:rubato"]
+
 [dependencies]
 anyhow.workspace = true
-
-[dev-dependencies]
+# Private temporary folder inside the store for voice conversion
 tempfile.workspace = true
+opus = { version = "0.4", optional = true }
+ogg = { version = "0.9", optional = true }
+symphonia = { version = "0.6", optional = true, default-features = false, features = [
+    "mp3", "aac", "alac", "flac", "pcm", "adpcm", "vorbis",
+    "isomp4", "mkv", "ogg", "wav", "aiff", "caf",
+] }
+rubato = { version = "5", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

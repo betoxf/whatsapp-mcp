@@ -10,7 +10,7 @@ rusqlite.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-anyhow.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
