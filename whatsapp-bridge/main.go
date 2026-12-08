@@ -24,6 +24,7 @@ import (
 	"bytes"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -409,6 +410,16 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
+// noteDisappearing keeps a chat's disappearing-messages timer, from the
+// setting message or from the timer every message carries.
+func noteDisappearing(store *MessageStore, evt *events.Message) {
+	if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_EPHEMERAL_SETTING {
+		store.SetDisappearing(evt.Info.Chat, pm.GetEphemeralExpiration())
+	} else if ci := contextInfo(evt.Message); ci != nil && ci.GetExpiration() > 0 {
+		store.SetDisappearing(evt.Info.Chat, ci.GetExpiration())
+	}
+}
+
 // mediaLength is how long a voice note, audio or video lasts, and whether
 // the audio is a voice note (recorded in the chat) rather than a sent file.
 func mediaLength(msg *waProto.Message) (seconds uint32, voiceNote bool) {
@@ -428,11 +439,21 @@ func mediaLength(msg *waProto.Message) (seconds uint32, voiceNote bool) {
 // a delete. Live messages, history sync and our own sends all go through here.
 func storeEvent(client *whatsmeow.Client, messageStore *MessageStore, evt *events.Message, conversation interface{}, logger waLog.Logger) bool {
 	change := eventChange(evt)
+	if conversation == nil {
+		noteDisappearing(messageStore, evt)
+	}
 	if change.Kind == changeNone {
 		return false
 	}
 	if change.Kind == changeStore {
 		noteAttention(&change.Row, evt.Message, myIDs(client))
+		if names := pollOptions(evt.Message); names != nil {
+			messageStore.SavePollOptions(change.Row.ID, change.Row.ChatJID, names)
+		}
+		if change.Row.FromMe {
+			// Writing in a chat means you have read it
+			messageStore.MarkReadUntil(evt.Info.Chat, change.Row.Time)
+		}
 	}
 	chatJID := change.Row.ChatJID
 	if change.Kind == changeStore {
@@ -453,6 +474,9 @@ func storeEvent(client *whatsmeow.Client, messageStore *MessageStore, evt *event
 
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+	if handlePollVote(client, messageStore, msg, logger) {
+		return
+	}
 	if !storeEvent(client, messageStore, msg, nil, logger) {
 		return
 	}
@@ -690,7 +714,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, watch *presenceWatch, port int, token string) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, watch *presenceWatch, look *lookups, port int, token string) {
 	// Lets the MCP server check it is talking to this bridge, and whether
 	// WhatsApp is connected
 	http.HandleFunc("/api/health", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
@@ -700,7 +724,53 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, watch
 			"pid":       os.Getpid(),
 			"connected": client.IsConnected(),
 			"logged_in": client.IsLoggedIn(),
+			"events":    stats.snapshot(), // per kind: [received, rows changed]
 		})
+	}))
+
+	// Live lookups, cached for 10 minutes: GET /api/group?jid=, /api/person?jid=, /api/blocklist
+	lookup := func(fetch func(types.JID) (any, error), needJID bool) http.HandlerFunc {
+		return guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
+			var jid types.JID
+			if needJID {
+				var err error
+				if jid, err = types.ParseJID(r.URL.Query().Get("jid")); err != nil || jid.User == "" {
+					http.Error(w, "Invalid JID", http.StatusBadRequest)
+					return
+				}
+			}
+			val, err := fetch(jid)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(val)
+		})
+	}
+	http.HandleFunc("/api/group", lookup(look.Group, true))
+	http.HandleFunc("/api/person", lookup(look.Person, true))
+	http.HandleFunc("/api/blocklist", lookup(func(types.JID) (any, error) { return look.Blocklist() }, false))
+
+	// Deletes from your phone found by the one-time full read: GET says how
+	// much they would remove, POST applies them
+	http.HandleFunc("/api/phone-deletes", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			n, err := messageStore.ApplyPendingDeletes()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"deleted_messages": n})
+			return
+		}
+		msgs, chats, err := messageStore.PendingDeletes()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"messages": msgs, "chats": chats})
 	}))
 
 	// Typing and online status while waiting for an answer (see presence.go).
@@ -941,6 +1011,7 @@ func main() {
 
 	// Typing and online status, only while a wait asks for it
 	watch := newPresenceWatch(client, logger)
+	look := newLookups(client)
 
 	// Names are copied from what whatsmeow knows, a moment after it learns more
 	names := &contactSyncer{client: client, store: messageStore, logger: logger}
@@ -963,13 +1034,42 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			names.Kick()
-			go syncChatStateOnce(client, messageStore, logger)
+			go func() {
+				syncSettingsOnce(client, messageStore, logger, "chat_state_synced",
+					appstate.WAPatchRegularHigh, appstate.WAPatchRegularLow)
+				// Stars, read marks, labels and deletes, for databases from
+				// before they were kept; old deletes wait in pending_deletes
+				syncSettingsOnce(client, messageStore, logger, "phone_state_synced",
+					appstate.WAPatchRegularHigh, appstate.WAPatchRegularLow, appstate.WAPatchRegular)
+			}()
 
 		case *events.Mute, *events.Archive, *events.Pin, *events.AppStateSyncComplete, *events.Receipt:
 			handleAttentionEvent(client, messageStore, v, logger)
 
 		case *events.ChatPresence, *events.Presence:
 			watch.Handle(v)
+
+		case *events.MarkChatAsRead, *events.Star, *events.DeleteForMe, *events.ClearChat, *events.DeleteChat,
+			*events.LabelEdit, *events.LabelAssociationChat:
+			handlePhoneStateEvent(messageStore, v, logger)
+
+		case *events.CallOffer, *events.CallOfferNotice, *events.CallAccept, *events.CallReject, *events.CallTerminate:
+			handleCallEvent(messageStore, v, logger)
+
+		case *events.GroupInfo:
+			handleGroupInfo(messageStore, v, logger)
+
+		case *events.JoinedGroup:
+			messageStore.db.Exec("INSERT INTO group_changes VALUES (?, ?, '', 'you joined', ?)",
+				v.JID.String(), dbTime(time.Now()), v.Reason)
+			stats.note("group_change", 1)
+
+		case *events.UndecryptableMessage:
+			n, err := messageStore.SaveUndecryptable(v)
+			stats.note("undecryptable", n)
+			if err != nil {
+				logger.Warnf("Failed to save an undecryptable message: %v", err)
+			}
 
 		case *events.LoggedOut:
 			// Stop rather than answer from a stale database; the MCP server
@@ -1037,7 +1137,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, watch, port, apiToken)
+	startRESTServer(client, messageStore, watch, look, port, apiToken)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1149,6 +1249,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if storeEvent(client, messageStore, evt, conversation, logger) {
 				syncedCount++
 			}
+			historyExtras(messageStore, jid, webMsg, client.Store.GetJID())
 		}
 	}
 

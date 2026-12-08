@@ -264,6 +264,48 @@ func migrate(db *sql.DB, path string) error {
 			return fmt.Errorf("step 5 (media length): %v", err)
 		}
 	}
+
+	if version < 6 {
+		// What else WhatsApp sends (see phonestate.go and extras.go). Unread
+		// counts start at meta.unread_since; older messages count as read.
+		err := inTx(db, func(tx *sql.Tx) error {
+			for _, stmt := range []string{
+				"ALTER TABLE chats ADD COLUMN read_until TEXT",
+				"ALTER TABLE chats ADD COLUMN marked_unread BOOLEAN NOT NULL DEFAULT 0",
+				"ALTER TABLE chats ADD COLUMN disappearing_seconds INTEGER",
+				"ALTER TABLE messages ADD COLUMN starred BOOLEAN NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN forwarded_score INTEGER NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN view_once BOOLEAN NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN undecryptable TEXT",
+				`CREATE TABLE IF NOT EXISTS reactions (message_id TEXT, chat_jid TEXT, sender TEXT, from_me BOOLEAN,
+					emoji TEXT NOT NULL, at TIMESTAMP, PRIMARY KEY (message_id, chat_jid, sender))`,
+				`CREATE TABLE IF NOT EXISTS poll_options (poll_id TEXT, chat_jid TEXT, idx INTEGER, name TEXT,
+					PRIMARY KEY (poll_id, chat_jid, idx))`,
+				`CREATE TABLE IF NOT EXISTS poll_votes (poll_id TEXT, chat_jid TEXT, voter TEXT, options TEXT NOT NULL,
+					at TIMESTAMP, PRIMARY KEY (poll_id, chat_jid, voter))`,
+				`CREATE TABLE IF NOT EXISTS calls (call_id TEXT PRIMARY KEY, caller TEXT, group_jid TEXT,
+					is_video BOOLEAN, is_group BOOLEAN, offered_at TIMESTAMP, accepted_at TIMESTAMP,
+					rejected_at TIMESTAMP, ended_at TIMESTAMP, end_reason TEXT)`,
+				`CREATE TABLE IF NOT EXISTS group_changes (group_jid TEXT, at TIMESTAMP, by TEXT, kind TEXT, detail TEXT)`,
+				"CREATE INDEX IF NOT EXISTS idx_group_changes ON group_changes(group_jid, at)",
+				`CREATE TABLE IF NOT EXISTS labels (id TEXT PRIMARY KEY, name TEXT, color INTEGER, deleted BOOLEAN NOT NULL DEFAULT 0)`,
+				`CREATE TABLE IF NOT EXISTS chat_labels (chat_jid TEXT, label_id TEXT, PRIMARY KEY (chat_jid, label_id))`,
+				// Deletes from your phone found by the one-time full read: kept
+				// here until you agree to apply them (see ApplyPendingDeletes)
+				`CREATE TABLE IF NOT EXISTS pending_deletes (kind TEXT, chat_jid TEXT, message_id TEXT, until TEXT)`,
+				"INSERT OR IGNORE INTO meta VALUES ('unread_since', '" + dbTime(time.Now()) + "')",
+				"PRAGMA user_version = 6",
+			} {
+				if _, err := tx.Exec(stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("step 6 (unread, deletes, calls, reactions, polls, groups, labels): %v", err)
+		}
+	}
 	return nil
 }
 
@@ -304,6 +346,8 @@ type msgRow struct {
 	Length                       uint64
 	Seconds                      uint32 // voice notes, audio and video
 	VoiceNote                    bool
+	ViewOnce                     bool
+	ForwardedScore               uint32 // 1 forwarded, 5 or more "forwarded many times"
 
 	// Filled by noteAttention: does it tag you, tag without names, or reply to you
 	MentionsMe, QuotesMe bool
@@ -315,10 +359,11 @@ type msgRow struct {
 type changeKind int
 
 const (
-	changeNone   changeKind = iota
-	changeStore             // a new message (or a history copy of one)
-	changeEdit              // the author changed the text of TargetID
-	changeRevoke            // the author deleted TargetID for everyone
+	changeNone     changeKind = iota
+	changeStore               // a new message (or a history copy of one)
+	changeEdit                // the author changed the text of TargetID
+	changeRevoke              // the author deleted TargetID for everyone
+	changeReaction            // someone reacted to TargetID (an empty emoji takes it back)
 )
 
 type msgChange struct {
@@ -343,6 +388,14 @@ func eventChange(evt *events.Message) msgChange {
 		Edited:  evt.IsEdit,
 	}
 
+	if r := msg.GetReactionMessage(); r != nil {
+		if r.GetKey().GetID() == "" {
+			return msgChange{}
+		}
+		row.Content = r.GetText()
+		return msgChange{Kind: changeReaction, Row: row, TargetID: r.GetKey().GetID()}
+	}
+
 	if pm := msg.GetProtocolMessage(); pm != nil {
 		target := pm.GetKey().GetID()
 		if target == "" {
@@ -364,6 +417,7 @@ func eventChange(evt *events.Message) msgChange {
 	row.Content = extractTextContent(msg)
 	row.MediaType, row.Filename, row.URL, row.MediaKey, row.SHA256, row.EncSHA256, row.Length = extractMediaInfo(msg)
 	row.Seconds, row.VoiceNote = mediaLength(msg)
+	row.ViewOnce = evt.IsViewOnce
 	if row.Content == "" && row.MediaType == "" {
 		return msgChange{}
 	}
@@ -398,11 +452,15 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 		res, err = store.db.Exec(`
 			INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type,
 				filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_edited,
-				mentions_me, non_jid_mentions, quoted_id, quotes_me, media_seconds, is_voice_note)
+				mentions_me, non_jid_mentions, quoted_id, quotes_me, media_seconds, is_voice_note,
+				view_once, forwarded_score)
 			VALUES (:id, :chat, :sender, :content, :time, :from_me, :media_type,
 				:filename, :url, :media_key, :sha, :enc_sha, :length, :edited,
-				:mentions_me, :non_jid, :quoted_id, :quotes_me, :seconds, :voice)
+				:mentions_me, :non_jid, :quoted_id, :quotes_me, :seconds, :voice, :view_once, :fwd)
 			ON CONFLICT(id, chat_jid) DO UPDATE SET
+				undecryptable = NULL,
+				view_once = max(messages.view_once, excluded.view_once),
+				forwarded_score = max(messages.forwarded_score, excluded.forwarded_score),
 				media_seconds = max(messages.media_seconds, excluded.media_seconds),
 				is_voice_note = max(messages.is_voice_note, excluded.is_voice_note),
 				mentions_me = max(messages.mentions_me, excluded.mentions_me),
@@ -435,7 +493,8 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 				sql.Named("edited", r.Edited), sql.Named("mentions_me", r.MentionsMe),
 				sql.Named("non_jid", r.NonJIDMentions), sql.Named("quoted_id", r.QuotedID),
 				sql.Named("quotes_me", r.QuotesMe), sql.Named("seconds", r.Seconds),
-				sql.Named("voice", r.VoiceNote),
+				sql.Named("voice", r.VoiceNote), sql.Named("view_once", r.ViewOnce),
+				sql.Named("fwd", r.ForwardedScore),
 			)...,
 		)
 	case changeEdit:
@@ -454,6 +513,8 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 			WHERE id = :target AND chat_jid = :chat AND `+sameAuthor,
 			append(author, sql.Named("target", c.TargetID), sql.Named("chat", r.ChatJID))...,
 		)
+	case changeReaction:
+		return store.SaveReaction(c.TargetID, r.ChatJID, r.Sender, r.FromMe, r.Content, r.Time)
 	default:
 		return false, nil
 	}
