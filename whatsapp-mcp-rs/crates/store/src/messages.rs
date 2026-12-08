@@ -704,6 +704,17 @@ impl Store {
     }
 
     /// `get_sender_name`
+    /// The phone number saved for a private ID (LID) user part, if known
+    pub fn phone_of_lid(&self, lid_user: &str) -> Option<String> {
+        self.conn()
+            .query_row(
+                "SELECT phone FROM contacts WHERE jid = ? AND phone != '' LIMIT 1",
+                [format!("{lid_user}@lid")],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
     pub fn get_sender_name(&self, sender: &str) -> String {
         sender_name(&self.conn(), sender)
     }

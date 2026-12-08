@@ -691,9 +691,18 @@ impl Tools {
             return items(&[json!({"error": self.app.client_error.read().await.clone()})]);
         };
         match c.blocked_numbers().await {
-            Ok(list) => items(
-                &list.iter().map(|u| json!({"number": u, "name": self.app.reads.get_sender_name(u)})).collect::<Vec<_>>(),
-            ),
+            Ok(list) => {
+                // One entry per person, by phone number when your contacts know
+                // the private ID WhatsApp gave
+                let mut seen = std::collections::HashSet::new();
+                let people: Vec<_> = list
+                    .iter()
+                    .map(|u| self.app.reads.phone_of_lid(u).unwrap_or_else(|| u.clone()))
+                    .filter(|u| seen.insert(u.clone()))
+                    .map(|u| json!({"number": u, "name": self.app.reads.get_sender_name(&u)}))
+                    .collect();
+                items(&people)
+            }
             Err(e) => items(&[json!({"error": e.to_string()})]),
         }
     }
