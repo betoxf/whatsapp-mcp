@@ -353,36 +353,50 @@ type personDetails struct {
 	Blocked      bool   `json:"blocked"`
 }
 
-func (l *lookups) blocked() (map[string]bool, error) {
+// blockedPeople is your blocked list, one entry per person: their phone
+// number if WhatsApp gives it, else their private ID.
+func (l *lookups) blockedPeople() ([]types.BlocklistItem, error) {
 	v, err := l.get("blocklist", func(ctx context.Context) (any, error) {
 		b, err := l.client.GetBlocklist(ctx, "")
 		if err != nil {
 			return nil, err
 		}
-		out := map[string]bool{}
-		for _, item := range b.Items {
-			for _, j := range []types.JID{item.LID, item.PN} {
-				if !j.IsEmpty() {
-					out[j.User] = true
-				}
-			}
-		}
-		return out, nil
+		return b.Items, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return v.(map[string]bool), nil
+	return v.([]types.BlocklistItem), nil
 }
 
-func (l *lookups) Blocklist() (any, error) {
-	b, err := l.blocked()
+func (l *lookups) blocked() (map[string]bool, error) {
+	items, err := l.blockedPeople()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(b))
-	for u := range b {
-		out = append(out, u)
+	out := map[string]bool{}
+	for _, item := range items {
+		for _, j := range []types.JID{item.LID, item.PN} {
+			if !j.IsEmpty() {
+				out[j.User] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+func (l *lookups) Blocklist() (any, error) {
+	items, err := l.blockedPeople()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if !item.PN.IsEmpty() {
+			out = append(out, item.PN.User)
+		} else if !item.LID.IsEmpty() {
+			out = append(out, item.LID.User)
+		}
 	}
 	return out, nil
 }
