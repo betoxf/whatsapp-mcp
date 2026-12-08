@@ -244,6 +244,26 @@ func migrate(db *sql.DB, path string) error {
 			return fmt.Errorf("step 4 (tags, receipts, chat state): %v", err)
 		}
 	}
+
+	if version < 5 {
+		// How long a voice note, audio or video is, so an agent can decide
+		// whether to download and transcribe it
+		err := inTx(db, func(tx *sql.Tx) error {
+			for _, stmt := range []string{
+				"ALTER TABLE messages ADD COLUMN media_seconds INTEGER NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN is_voice_note BOOLEAN NOT NULL DEFAULT 0",
+				"PRAGMA user_version = 5",
+			} {
+				if _, err := tx.Exec(stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("step 5 (media length): %v", err)
+		}
+	}
 	return nil
 }
 
@@ -282,6 +302,8 @@ type msgRow struct {
 	MediaType, Filename, URL     string
 	MediaKey, SHA256, EncSHA256  []byte
 	Length                       uint64
+	Seconds                      uint32 // voice notes, audio and video
+	VoiceNote                    bool
 
 	// Filled by noteAttention: does it tag you, tag without names, or reply to you
 	MentionsMe, QuotesMe bool
@@ -341,6 +363,7 @@ func eventChange(evt *events.Message) msgChange {
 
 	row.Content = extractTextContent(msg)
 	row.MediaType, row.Filename, row.URL, row.MediaKey, row.SHA256, row.EncSHA256, row.Length = extractMediaInfo(msg)
+	row.Seconds, row.VoiceNote = mediaLength(msg)
 	if row.Content == "" && row.MediaType == "" {
 		return msgChange{}
 	}
@@ -375,11 +398,13 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 		res, err = store.db.Exec(`
 			INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type,
 				filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_edited,
-				mentions_me, non_jid_mentions, quoted_id, quotes_me)
+				mentions_me, non_jid_mentions, quoted_id, quotes_me, media_seconds, is_voice_note)
 			VALUES (:id, :chat, :sender, :content, :time, :from_me, :media_type,
 				:filename, :url, :media_key, :sha, :enc_sha, :length, :edited,
-				:mentions_me, :non_jid, :quoted_id, :quotes_me)
+				:mentions_me, :non_jid, :quoted_id, :quotes_me, :seconds, :voice)
 			ON CONFLICT(id, chat_jid) DO UPDATE SET
+				media_seconds = max(messages.media_seconds, excluded.media_seconds),
+				is_voice_note = max(messages.is_voice_note, excluded.is_voice_note),
 				mentions_me = max(messages.mentions_me, excluded.mentions_me),
 				non_jid_mentions = max(messages.non_jid_mentions, excluded.non_jid_mentions),
 				quoted_id = COALESCE(NULLIF(messages.quoted_id, ''), excluded.quoted_id),
@@ -409,7 +434,8 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 				sql.Named("sha", r.SHA256), sql.Named("enc_sha", r.EncSHA256), sql.Named("length", r.Length),
 				sql.Named("edited", r.Edited), sql.Named("mentions_me", r.MentionsMe),
 				sql.Named("non_jid", r.NonJIDMentions), sql.Named("quoted_id", r.QuotedID),
-				sql.Named("quotes_me", r.QuotesMe),
+				sql.Named("quotes_me", r.QuotesMe), sql.Named("seconds", r.Seconds),
+				sql.Named("voice", r.VoiceNote),
 			)...,
 		)
 	case changeEdit:

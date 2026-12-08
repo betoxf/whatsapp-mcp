@@ -316,5 +316,55 @@ class AttentionTests(unittest.TestCase):
         self.assertIn("update", whatsapp.list_mentions())
 
 
+class MediaTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        db = os.path.join(self.dir.name, "messages.db")
+        conn = sqlite3.connect(db)
+        conn.executescript(CURRENT + ATTENTION + """
+ALTER TABLE messages ADD COLUMN media_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN is_voice_note BOOLEAN NOT NULL DEFAULT 0;
+INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, media_seconds, is_voice_note) VALUES
+  ('V1', '111@s.whatsapp.net', '111', '', '2026-12-08 12:00:00+00:00', 0, 'audio', 'audio_1.ogg', 75, 1),
+  ('F1', '111@s.whatsapp.net', '111', '', '2026-12-08 12:01:00+00:00', 0, 'document', 'invoice.pdf', 0, 0),
+  ('I1', '111@s.whatsapp.net', '111', 'look', '2026-12-08 12:02:00+00:00', 0, 'image', 'image_1.jpg', 0, 0);
+""")
+        conn.close()
+        self._old = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = db
+        self.file = os.path.join(self.dir.name, "voice.ogg")
+        open(self.file, "w").close()
+
+    def tearDown(self):
+        whatsapp.MESSAGES_DB_PATH = self._old
+        os.environ.pop("WHATSAPP_TRANSCRIBE_COMMAND", None)
+        self.dir.cleanup()
+
+    def test_attachments_say_what_they_are_and_how_to_open_them(self):
+        out = whatsapp.list_messages(chat_jid="111@s.whatsapp.net", after="2026-12-08T11:59:00+00:00")
+        self.assertIn("[voice note 1:15 - Message ID: V1", out)
+        self.assertIn('[document "invoice.pdf" - Message ID: F1', out)
+        self.assertIn("[image - Message ID: I1", out)
+        self.assertNotIn("image_1.jpg", out)
+        self.assertIn("download_media", out)
+        self.assertNotIn("download_media", whatsapp.list_messages(chat_jid="120363@g.us"))
+
+    def transcribe(self, message_id):
+        import asyncio
+        import main
+        main.ensure_bridge = lambda: None
+        main.whatsapp_download_media = lambda m, c: self.file
+        return asyncio.run(main.transcribe_media(message_id, "111@s.whatsapp.net"))
+
+    def test_transcribe_runs_the_configured_command(self):
+        self.assertIn("No transcription command", self.transcribe("V1"))
+        os.environ["WHATSAPP_TRANSCRIBE_COMMAND"] = "echo said:"
+        out = self.transcribe("V1")
+        self.assertIn("said: " + self.file, out)
+        self.assertIn("has no voice note", self.transcribe("F1"))
+        os.environ["WHATSAPP_TRANSCRIBE_COMMAND"] = "false"
+        self.assertIn("failed", self.transcribe("V1"))
+
+
 if __name__ == "__main__":
     unittest.main()

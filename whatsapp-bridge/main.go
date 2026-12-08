@@ -409,6 +409,21 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
+// mediaLength is how long a voice note, audio or video lasts, and whether
+// the audio is a voice note (recorded in the chat) rather than a sent file.
+func mediaLength(msg *waProto.Message) (seconds uint32, voiceNote bool) {
+	if aud := msg.GetAudioMessage(); aud != nil {
+		return aud.GetSeconds(), aud.GetPTT()
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetSeconds(), false
+	}
+	if vid := msg.GetPtvMessage(); vid != nil {
+		return vid.GetSeconds(), false
+	}
+	return 0, false
+}
+
 // storeEvent saves what a message event changes: a new message, an edit or
 // a delete. Live messages, history sync and our own sends all go through here.
 func storeEvent(client *whatsmeow.Client, messageStore *MessageStore, evt *events.Message, conversation interface{}, logger waLog.Logger) bool {

@@ -20,9 +20,13 @@ from whatsapp import (
     person_chats as whatsapp_person_chats,
     watch_presence as whatsapp_watch_presence,
     describe_presence as whatsapp_describe_presence,
+    media_type_of as whatsapp_media_type_of,
+    TRANSCRIBABLE,
     _now_db,
 )
 import asyncio
+import os
+import shlex
 import time
 from bridge import ensure_bridge
 
@@ -264,7 +268,9 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
 @mcp.tool()
 @needs_bridge
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
-    """Download media from a WhatsApp message and get the local file path.
+    """Download the photo, video, voice note, audio, sticker or document of a message and get
+    the local file path, to look at it or pass it to other tools. Messages show their
+    attachment with its message ID and chat JID.
     
     Args:
         message_id: The ID of the message containing the media
@@ -342,6 +348,43 @@ async def wait_for_reply(chat_jid: str, timeout_seconds: int = 120, watch_typing
                 out += whatsapp_describe_presence(last_typing, online)
             return note + out
         await asyncio.sleep(2)
+
+TRANSCRIBE_TIMEOUT = 900  # seconds
+
+
+@mcp.tool()
+async def transcribe_media(message_id: str, chat_jid: str) -> str:
+    """Write down what a voice note, audio or video says. Downloads it, then runs the
+    transcription command set in WHATSAPP_TRANSCRIBE_COMMAND (the file path is added at the end).
+    The command decides where the audio goes; without one, use download_media and your own tools.
+
+    Args:
+        message_id: The ID of the message with the voice note, audio or video
+        chat_jid: The JID of the chat containing the message
+    """
+    ensure_bridge()
+    command = os.environ.get("WHATSAPP_TRANSCRIBE_COMMAND", "").strip()
+    if not command:
+        return ("No transcription command is set (WHATSAPP_TRANSCRIBE_COMMAND). "
+                "Use download_media to get the file and transcribe it with your own tools.")
+    kind = whatsapp_media_type_of(message_id, chat_jid)
+    if kind not in TRANSCRIBABLE:
+        return f"Message {message_id} has no voice note, audio or video (it has: {kind or 'nothing'})."
+    try:
+        path = await asyncio.to_thread(whatsapp_download_media, message_id, chat_jid)
+    except RuntimeError as e:
+        return f"Could not download it: {e}"
+    proc = await asyncio.create_subprocess_exec(
+        *shlex.split(command), path, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), TRANSCRIBE_TIMEOUT)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return f"Transcription took longer than {TRANSCRIBE_TIMEOUT} seconds and was stopped. The file is at {path}."
+    if proc.returncode != 0:
+        return f"Transcription failed ({proc.returncode}): {err.decode(errors='replace').strip()[-500:]}. The file is at {path}."
+    text = out.decode(errors="replace").strip()
+    return f"Transcript of {kind} {message_id} (file: {path}):\n{text or '(no speech found)'}"
 
 if __name__ == "__main__":
     # Start the bridge on demand; it stops when this server exits

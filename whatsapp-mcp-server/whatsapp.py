@@ -102,6 +102,9 @@ class Message:
     mentions_me: bool = False
     non_jid_mentions: int = 0
     quotes_me: bool = False
+    filename: Optional[str] = None
+    media_seconds: int = 0  # voice notes, audio and video; 0 when not known
+    is_voice_note: bool = False
 
 @dataclass
 class Chat:
@@ -144,8 +147,10 @@ def _message_columns(cursor) -> str:
     flags = "m.is_edited, m.is_deleted" if {"is_edited", "is_deleted"} <= have else "0, 0"
     attention = ("m.delivered_at, m.read_at, m.played_at, m.mentions_me, m.non_jid_mentions, m.quotes_me"
                  if "read_at" in have else "NULL, NULL, NULL, 0, 0, 0")
+    length = "m.media_seconds, m.is_voice_note" if "media_seconds" in have else "0, 0"
+    filename = "m.filename" if "filename" in have else "NULL"
     return (f"m.timestamp, m.sender, c.name, m.content, m.is_from_me, c.jid, m.id, m.media_type, {flags}, m.rowid, "
-            f"{attention}")
+            f"{attention}, {filename}, {length}")
 
 
 def _message(row) -> Message:
@@ -166,6 +171,9 @@ def _message(row) -> Message:
         mentions_me=bool(row[14]),
         non_jid_mentions=row[15] or 0,
         quotes_me=bool(row[16]),
+        filename=row[17],
+        media_seconds=row[18] or 0,
+        is_voice_note=bool(row[19]),
     )
 
 
@@ -309,7 +317,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     # Every message shows its ID, so it can be passed to get_message_context
     # or download_media
     if message.media_type:
-        content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
+        content_prefix = f"[{_media_label(message)} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     else:
         content_prefix = f"[Message ID: {message.id}] "
 
@@ -327,6 +335,20 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     except Exception as e:
         _log(f"Error formatting message: {e}")
     return output
+
+def _media_label(message: Message) -> str:
+    """What the attachment is, so the agent can decide whether to open or transcribe it."""
+    kind = "voice note" if message.is_voice_note else message.media_type
+    if message.media_seconds:
+        kind += f" {message.media_seconds // 60}:{message.media_seconds % 60:02d}"
+    if message.media_type == "document" and message.filename:
+        kind += f' "{_one_line(message.filename)}"'
+    return kind
+
+
+MEDIA_HINT = ("(Attachments: download_media(message_id, chat_jid) saves one as a local file to look at; "
+              "transcribe_media(message_id, chat_jid) writes down what a voice note, audio or video says.)\n")
+
 
 def _marks(message: Message) -> str:
     """Receipts on your messages; tags and replies on theirs."""
@@ -354,6 +376,8 @@ def format_messages_list(messages: List[Message], show_chat_info: bool = True) -
 
     for message in messages:
         output += format_message(message, show_chat_info)
+    if any(m.media_type and not m.is_deleted for m in messages):
+        output += MEDIA_HINT
     return output
 
 def list_messages(
@@ -976,3 +1000,16 @@ def describe_presence(last_typing: Optional[dict], online: Optional[dict]) -> st
         elif online.get("last_seen") and not online["last_seen"].startswith("0001"):
             out += f"Last seen {_local_time(online['last_seen']):%Y-%m-%d %H:%M}.\n"
     return out
+
+
+TRANSCRIBABLE = ("audio", "video")
+
+
+def media_type_of(message_id: str, chat_jid: str) -> Optional[str]:
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        row = conn.execute("SELECT media_type FROM messages WHERE id = ? AND chat_jid = ?",
+                           (message_id, chat_jid)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()

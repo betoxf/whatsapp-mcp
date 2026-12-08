@@ -149,6 +149,19 @@ func TestChatStateReachesBothOfAPersonsChats(t *testing.T) {
 	}
 }
 
+func TestVoiceNoteLengthIsSaved(t *testing.T) {
+	s := newStore(t)
+	evt := textEvent("2000@s.whatsapp.net", "2000", "v1", "", false, time.Unix(1000, 0))
+	evt.Message = &waE2E.Message{AudioMessage: &waE2E.AudioMessage{URL: proto.String("u"), Seconds: proto.Uint32(42), PTT: proto.Bool(true)}}
+	save(t, s, evt)
+	var secs int
+	var voice bool
+	s.db.QueryRow("SELECT media_seconds, is_voice_note FROM messages WHERE id = 'v1'").Scan(&secs, &voice)
+	if secs != 42 || !voice {
+		t.Fatalf("seconds %d, voice note %v", secs, voice)
+	}
+}
+
 func TestMuteValue(t *testing.T) {
 	end := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
