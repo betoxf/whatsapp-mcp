@@ -1,0 +1,94 @@
+/* Shared look of the README's pictures (same as Universal Computer Use). `render.sh` draws each page once light and once with ?dark. */
+:root {
+  --paper: #f0efec;
+  --paper-2: #e6e4df;
+  --card: #ffffff;
+  --ink: #0b0b0b;
+  --ink-2: #4a4843;
+  --ink-3: #85827b;
+  --line: rgba(11, 11, 11, 0.12);
+  --line-2: rgba(11, 11, 11, 0.22);
+  --glow-a: rgba(51, 88, 212, 0.16);
+  --glow-b: rgba(232, 89, 12, 0.14);
+  --window: #ffffff;
+  --window-bar: #ecebe7;
+  --skeleton: rgba(11, 11, 11, 0.13);
+  --skeleton-2: rgba(11, 11, 11, 0.07);
+  --shadow: 0 18px 40px rgba(20, 18, 14, 0.16), 0 2px 6px rgba(20, 18, 14, 0.08);
+  --red: #e5484d;
+  --green: #2b9a66;
+  --blue: #3358d4;
+  --orange: #e8590c;
+  --purple: #8e4ec6;
+}
+html.dark {
+  --paper: #111010;
+  --paper-2: #1b1a18;
+  --card: #1d1c1a;
+  --ink: #f0efec;
+  --ink-2: #b9b6ae;
+  --ink-3: #85827b;
+  --line: rgba(240, 239, 236, 0.13);
+  --line-2: rgba(240, 239, 236, 0.26);
+  --glow-a: rgba(51, 88, 212, 0.30);
+  --glow-b: rgba(229, 72, 77, 0.22);
+  --window: #262522;
+  --window-bar: #32312d;
+  --skeleton: rgba(240, 239, 236, 0.16);
+  --skeleton-2: rgba(240, 239, 236, 0.08);
+  --shadow: 0 18px 44px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: transparent; }
+body {
+  font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+.stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 32px;
+  background:
+    radial-gradient(760px 460px at 8% -6%, var(--glow-a), transparent 62%),
+    radial-gradient(700px 480px at 104% 108%, var(--glow-b), transparent 60%),
+    var(--paper);
+  border: 1px solid var(--line);
+}
+.window {
+  position: absolute;
+  background: var(--window);
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.window .bar {
+  height: 18px;
+  background: var(--window-bar);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+}
+.window .bar i { width: 6px; height: 6px; border-radius: 50%; background: var(--skeleton); display: block; }
+.sk { display: block; height: 6px; border-radius: 3px; background: var(--skeleton); }
+.sk.soft { background: var(--skeleton-2); }
+.chip {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.10);
+  white-space: nowrap;
+}
+.chip b { width: 8px; height: 8px; border-radius: 50%; display: block; }
+.pointer { position: absolute; width: 16px; height: 22px; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.35)); }
