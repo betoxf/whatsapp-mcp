@@ -17,6 +17,9 @@ from whatsapp import (
     list_mentions as whatsapp_list_mentions,
     reply_status as whatsapp_reply_status,
     describe_wait as whatsapp_describe_wait,
+    person_chats as whatsapp_person_chats,
+    watch_presence as whatsapp_watch_presence,
+    describe_presence as whatsapp_describe_presence,
     _now_db,
 )
 import asyncio
@@ -303,7 +306,7 @@ MAX_WAIT_SECONDS = 600
 
 
 @mcp.tool()
-async def wait_for_reply(chat_jid: str, timeout_seconds: int = 120) -> str:
+async def wait_for_reply(chat_jid: str, timeout_seconds: int = 120, watch_typing: bool = False) -> str:
     """Wait until someone answers in a chat: returns the messages they sent after your last
     message there, as soon as there are any (at once if they already answered). If nobody
     answers in time, says so, with whether your last message was delivered or read; call it
@@ -312,15 +315,32 @@ async def wait_for_reply(chat_jid: str, timeout_seconds: int = 120) -> str:
     Args:
         chat_jid: The chat to watch (a person's chat or a group)
         timeout_seconds: How long to wait, at most 600 (default 120)
+        watch_typing: Also report whether they are typing or online. This marks you online
+            for your contacts while waiting, so the bridge only allows it with
+            WHATSAPP_ALLOW_ONLINE=1 (default False)
     """
     ensure_bridge()
     timeout = max(0, min(int(timeout_seconds), MAX_WAIT_SECONDS))
     started, since = time.monotonic(), _now_db()
+    jids = whatsapp_person_chats(chat_jid) if watch_typing else []
+    note, last_typing, online = "", None, None
+    if watch_typing:
+        _, refusal = whatsapp_watch_presence(jids, timeout + 10)
+        if refusal:
+            note, jids = f"Typing not watched: {refusal}\n", []
     while True:
         replies, mine = whatsapp_reply_status(chat_jid, since)
         waited = time.monotonic() - started
+        if jids:
+            status, _ = whatsapp_watch_presence(jids)
+            if status:
+                last_typing = status.get("typing") or last_typing
+                online = status.get("online") or online
         if replies or waited >= timeout:
-            return whatsapp_describe_wait(chat_jid, replies, mine, waited)
+            out = whatsapp_describe_wait(chat_jid, replies, mine, waited)
+            if not replies:
+                out += whatsapp_describe_presence(last_typing, online)
+            return note + out
         await asyncio.sleep(2)
 
 if __name__ == "__main__":

@@ -675,7 +675,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, token string) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, watch *presenceWatch, port int, token string) {
 	// Lets the MCP server check it is talking to this bridge, and whether
 	// WhatsApp is connected
 	http.HandleFunc("/api/health", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
@@ -686,6 +686,52 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			"connected": client.IsConnected(),
 			"logged_in": client.IsLoggedIn(),
 		})
+	}))
+
+	// Typing and online status while waiting for an answer (see presence.go).
+	// POST {"jids": [...], "seconds": n} starts or extends a watch; GET
+	// ?jid=...&jid=... says what is known now.
+	http.HandleFunc("/api/watch", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {
+		var raw []string
+		var seconds int
+		switch r.Method {
+		case http.MethodGet:
+			raw = r.URL.Query()["jid"]
+		case http.MethodPost:
+			var req struct {
+				JIDs    []string `json:"jids"`
+				Seconds int      `json:"seconds"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "Invalid request format", http.StatusBadRequest)
+				return
+			}
+			raw, seconds = req.JIDs, req.Seconds
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var jids []types.JID
+		for _, s := range raw {
+			jid, err := types.ParseJID(s)
+			if err != nil || jid.User == "" {
+				http.Error(w, "Invalid JID", http.StatusBadRequest)
+				return
+			}
+			jids = append(jids, jid)
+		}
+		if len(jids) == 0 || len(jids) > 4 {
+			http.Error(w, "Give one to four JIDs", http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if err := watch.Watch(jids, time.Duration(seconds)*time.Second); err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(watch.Status(jids))
 	}))
 
 	// Handler for sending messages
@@ -878,6 +924,9 @@ func main() {
 	// archive and pin of existing chats would never be saved
 	client.EmitAppStateEventsOnFullSync = true
 
+	// Typing and online status, only while a wait asks for it
+	watch := newPresenceWatch(client, logger)
+
 	// Names are copied from what whatsmeow knows, a moment after it learns more
 	names := &contactSyncer{client: client, store: messageStore, logger: logger}
 
@@ -903,6 +952,9 @@ func main() {
 
 		case *events.Mute, *events.Archive, *events.Pin, *events.AppStateSyncComplete, *events.Receipt:
 			handleAttentionEvent(client, messageStore, v, logger)
+
+		case *events.ChatPresence, *events.Presence:
+			watch.Handle(v)
 
 		case *events.LoggedOut:
 			// Stop rather than answer from a stale database; the MCP server
@@ -970,7 +1022,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, port, apiToken)
+	startRESTServer(client, messageStore, watch, port, apiToken)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)

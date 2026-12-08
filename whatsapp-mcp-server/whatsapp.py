@@ -941,3 +941,38 @@ def describe_wait(chat_jid: str, replies: List[Message], mine: Optional[Message]
         if not (mine.read_at or mine.delivered_at):
             out += "No delivery or read receipt yet (they may have read receipts turned off).\n"
     return out
+
+
+def person_chats(chat_jid: str) -> List[str]:
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        return _person_chats(conn.cursor(), chat_jid)
+    finally:
+        conn.close()
+
+
+def watch_presence(jids: List[str], seconds: Optional[int] = None) -> Tuple[Optional[dict], Optional[str]]:
+    """Start or extend a typing watch (seconds given) or read its status. Returns (status, refusal)."""
+    url = f"{WHATSAPP_API_BASE_URL}/watch"
+    try:
+        if seconds is None:
+            r = requests.get(url, params=[("jid", j) for j in jids], headers=_bridge_headers(), timeout=10)
+        else:
+            r = requests.post(url, json={"jids": jids, "seconds": seconds}, headers=_bridge_headers(), timeout=30)
+    except requests.RequestException as e:
+        return None, f"Could not reach the WhatsApp bridge: {e}"
+    if r.status_code != 200:
+        return None, r.text.strip()
+    return r.json(), None
+
+
+def describe_presence(last_typing: Optional[dict], online: Optional[dict]) -> str:
+    out = ""
+    if last_typing:
+        out += f"They were {last_typing['state']} at {_local_time(last_typing['at']):%H:%M:%S}.\n"
+    if online:
+        if online.get("online"):
+            out += "They are online.\n"
+        elif online.get("last_seen") and not online["last_seen"].startswith("0001"):
+            out += f"Last seen {_local_time(online['last_seen']):%Y-%m-%d %H:%M}.\n"
+    return out

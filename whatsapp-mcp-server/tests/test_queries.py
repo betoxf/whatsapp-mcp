@@ -298,6 +298,13 @@ class AttentionTests(unittest.TestCase):
         replies, mine = whatsapp.reply_status("222@s.whatsapp.net", "2026-12-08 12:00:00+00:00")
         self.assertEqual((replies, mine), ([], None))
 
+    def test_typing_and_last_seen_are_described(self):
+        out = whatsapp.describe_presence({"state": "recording", "at": "2026-12-08T11:04:00Z"},
+                                         {"online": False, "last_seen": "2026-12-08T11:00:00Z"})
+        self.assertIn("recording", out)
+        self.assertIn("Last seen", out)
+        self.assertEqual(whatsapp.describe_presence(None, {"online": False, "last_seen": "0001-01-01T00:00:00Z"}), "")
+
     def test_older_database_refuses_filters_but_lists(self):
         whatsapp.MESSAGES_DB_PATH = os.path.join(self.dir.name, "old.db")
         conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
