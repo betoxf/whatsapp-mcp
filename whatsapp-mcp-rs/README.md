@@ -1,0 +1,33 @@
+# whatsapp-mcp (Rust prototype)
+
+One program instead of the Go bridge plus the Python server: it holds the
+WhatsApp connection, saves messages to `messages.db` and answers MCP tool calls
+on stdin/stdout. **Prototype**: the Go bridge and Python server are still the
+supported version.
+
+```bash
+cargo build --release              # target/release/whatsapp-mcp, ~18 MB, no Go, Python or uv
+whatsapp-mcp link --phone 15551234567   # link once: shows a QR code and a pair code
+whatsapp-mcp                       # run as the MCP server
+```
+
+- Data goes in `--store DIR`, `WHATSAPP_STORE_DIR`, or a `store` folder next to
+  the program; files are sent from the `outbox` folder beside it.
+- `WHATSAPP_READ_DB=path/to/messages.db` makes the tools read another database
+  (read-only), for comparing with the Python server.
+- The same settings as today: `WHATSAPP_READ_ONLY`, `WHATSAPP_ALLOWED_RECIPIENTS`,
+  `WHATSAPP_MEDIA_ROOTS`, `WHATSAPP_TRANSCRIBE_COMMAND`; logs go to
+  `store/whatsapp-mcp.log` (`WHATSAPP_LOG=debug` for more).
+- Linking makes a new login: the Go bridge's login can't be reused.
+
+| Crate | What it does |
+| --- | --- |
+| `types` | What the WhatsApp side tells the database side |
+| `store` | `messages.db`: the same schema (version 6) and the same answers as the Python server |
+| `security` | Outbox-only sending, safe file names, recipient rules, voice notes (ffmpeg, or `--features native-voice`) |
+| `client` | WhatsApp through [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) 0.8 (pinned); never shows you online or sends read receipts |
+| `server` | The program and its 21 MCP tools |
+
+Not in the prototype yet: group info, contact info, the blocked list, typing
+watch, calls, labels, stars, phone-side deletes, and votes on polls created
+before the program started.
