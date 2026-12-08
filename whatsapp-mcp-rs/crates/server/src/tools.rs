@@ -260,7 +260,7 @@ pub struct WaitForReply {
     /// How long to wait, at most 600 (default 120)
     #[serde(default = "default_wait")]
     timeout_seconds: u64,
-    /// Also report typing (not available in the Rust prototype yet)
+    /// Also report typing (not available in the Rust version yet)
     #[serde(default)]
     watch_typing: bool,
 }
@@ -517,7 +517,7 @@ impl Tools {
         let timeout = a.timeout_seconds.min(MAX_WAIT_SECONDS) as f64;
         let started = Instant::now();
         let since = wa_store::now_db();
-        let note = if a.watch_typing { "Typing not watched: not in the Rust prototype yet.\n" } else { "" };
+        let note = if a.watch_typing { "Typing not watched: not in the Rust version yet.\n" } else { "" };
         loop {
             let (replies, mine) = match self.app.reads.reply_status(&a.chat_jid, Some(&since)) {
                 Ok(r) => r,
@@ -578,19 +578,19 @@ impl Tools {
         }
     }
 
-    #[tool(description = "A group's members, admins, description and settings. Not in the Rust prototype yet.")]
+    #[tool(description = "A group's members, admins, description and settings. Not in the Rust version yet.")]
     async fn get_group_info(&self, Parameters(_a): Parameters<GroupJid>) -> Answer {
-        one(&json!({"error": "not in the Rust prototype yet"}))
+        one(&json!({"error": "not in the Rust version yet"}))
     }
 
-    #[tool(description = "A person's about text, profile picture and whether you blocked them. Not in the Rust prototype yet.")]
+    #[tool(description = "A person's about text, profile picture and whether you blocked them. Not in the Rust version yet.")]
     async fn get_contact_info(&self, Parameters(_a): Parameters<Jid>) -> Answer {
-        one(&json!({"error": "not in the Rust prototype yet"}))
+        one(&json!({"error": "not in the Rust version yet"}))
     }
 
-    #[tool(description = "The people you have blocked on WhatsApp. Not in the Rust prototype yet.")]
+    #[tool(description = "The people you have blocked on WhatsApp. Not in the Rust version yet.")]
     async fn list_blocked_contacts(&self) -> Answer {
-        items(&[json!({"error": "not in the Rust prototype yet"})])
+        items(&[json!({"error": "not in the Rust version yet"})])
     }
 
     #[tool(description = "Send a WhatsApp poll people answer with a tap. WhatsApp polls cannot hold pictures, so with image_paths each picture is sent first, captioned with its numbered option (\"1. Red truck\"), then the poll with the same numbered options.")]

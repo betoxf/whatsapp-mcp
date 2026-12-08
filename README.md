@@ -6,11 +6,14 @@
 
   <h3>WhatsApp MCP</h3>
   <p><strong>Your WhatsApp, ready for your agent.</strong></p>
-  <p>An MCP server that lets Claude, Cursor and other agents search your chats, read photos and documents, and send messages and files from your own WhatsApp account. A small bridge on your computer signs in as a linked device and keeps your messages in a local database.</p>
+  <p>An MCP server that lets Claude, Cursor and other agents search your chats, read photos and documents, and send messages and files from your own WhatsApp account. It signs in as a linked device and keeps your messages in a local database on your computer.</p>
+
+  <p><strong>🦀 Rewritten in Rust.</strong> It's now one 18 MB program: download it and run it, with no Go, Python or uv to install. It starts in 40 ms instead of 290 ms, answers 3 to 14 times faster and uses about 20 MB of memory instead of over 90 MB. <a href="#install">Install it</a>. The original Go + Python version is still here for the few tools the Rust one doesn't have yet.</p>
 
   <p>
     <a href="LICENSE"><img src="assets/badges/license.svg" alt="MIT license"></a>
     <img src="assets/badges/mcp.svg" alt="MCP server">
+    <img src="assets/badges/rust.svg" alt="Written in Rust">
     <img src="assets/badges/go.svg" alt="Go bridge">
     <img src="assets/badges/python.svg" alt="Python 3.11 or newer">
     <img src="assets/badges/platforms.svg" alt="macOS, Linux and Windows">
@@ -69,6 +72,37 @@ database, so an existing install [moves over](#moving-over-from-lharrieswhatsapp
 > client asking before every tool that sends, or turn on [read-only mode](#settings).
 
 ## Install
+
+### Rust version (one download)
+
+Download the program for your computer from the [latest release](https://github.com/betoxf/whatsapp-mcp/releases/latest):
+`macos-arm64` (Apple silicon), `macos-x64`, `linux-x64`, `linux-arm64` or `windows-x64`. For example, on a Mac with
+Apple silicon:
+
+```bash
+mkdir -p ~/whatsapp-mcp && cd ~/whatsapp-mcp
+curl -L https://github.com/betoxf/whatsapp-mcp/releases/latest/download/whatsapp-mcp-macos-arm64.tar.gz | tar xz
+./whatsapp-mcp link
+```
+
+`link` shows a QR code: scan it with WhatsApp on your phone (**Settings > Linked Devices > Link a device**). Then add
+it to your MCP client and restart the client:
+
+```bash
+claude mcp add whatsapp -- ~/whatsapp-mcp/whatsapp-mcp
+```
+
+```json
+{ "mcpServers": { "whatsapp": { "command": "/Users/you/whatsapp-mcp/whatsapp-mcp" } } }
+```
+
+It keeps its data in a `store` folder next to the program and sends files only from the `outbox` folder beside it.
+The same [settings](#settings) apply. Not in the Rust version yet: `get_group_info`, `get_contact_info`,
+`list_blocked_contacts`, typing in `wait_for_reply`, calls, labels and stars; use the Go + Python version below if you
+need them. To build it yourself instead: `cd whatsapp-mcp-rs && cargo build --release`. More in
+[whatsapp-mcp-rs](whatsapp-mcp-rs/README.md).
+
+### Go + Python version
 
 You need:
 

@@ -1,13 +1,14 @@
-# whatsapp-mcp (Rust prototype)
+# whatsapp-mcp in Rust
 
 One program instead of the Go bridge plus the Python server: it holds the
 WhatsApp connection, saves messages to `messages.db` and answers MCP tool calls
-on stdin/stdout. **Prototype**: the Go bridge and Python server are still the
-supported version.
+on stdin/stdout. Prebuilt programs are on the
+[releases page](https://github.com/betoxf/whatsapp-mcp/releases/latest); the Go
+bridge and Python server remain for the tools listed at the end.
 
 ```bash
 cargo build --release              # target/release/whatsapp-mcp, ~18 MB, no Go, Python or uv
-whatsapp-mcp link --phone 15551234567   # link once: shows a QR code and a pair code
+whatsapp-mcp link                  # link once: shows a QR code (--phone 15551234567 for a pair code)
 whatsapp-mcp                       # run as the MCP server
 ```
 
@@ -33,6 +34,6 @@ whatsapp-mcp                       # run as the MCP server
 | `client` | WhatsApp through [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) 0.8 (pinned); never shows you online or sends read receipts |
 | `server` | The program and its 21 MCP tools |
 
-Not in the prototype yet: group info, contact info, the blocked list, typing
+Not in the Rust version yet: group info, contact info, the blocked list, typing
 watch, calls, labels, stars, phone-side deletes, and votes on polls created
 before the program started.
