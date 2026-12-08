@@ -171,28 +171,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, "Not connected to WhatsApp", ""
 	}
 
-	// Create JID for recipient
-	var recipientJID types.JID
-	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
-	}
-
-	if err := checkRecipient(recipientJID.User, recipientJID.Server); err != nil {
+	recipientJID, err := parseRecipient(recipient)
+	if err != nil {
 		return false, err.Error(), ""
 	}
 
@@ -336,22 +316,42 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		msg.Conversation = proto.String(message)
 	}
 
-	// Send message
-	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
-
+	id, err := sendAndSave(client, messageStore, recipientJID, msg)
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
+	return true, fmt.Sprintf("Message sent to %s", recipient), id
+}
 
-	// WhatsApp does not echo our own sends back, so save it here or it would
-	// be missing from every chat
+// parseRecipient turns a phone number or JID into a JID we may send to.
+func parseRecipient(recipient string) (types.JID, error) {
+	recipientJID := types.JID{User: recipient, Server: types.DefaultUserServer}
+	if strings.Contains(recipient, "@") {
+		var err error
+		if recipientJID, err = types.ParseJID(recipient); err != nil {
+			return types.JID{}, fmt.Errorf("Error parsing JID: %v", err)
+		}
+	}
+	if err := checkRecipient(recipientJID.User, recipientJID.Server); err != nil {
+		return types.JID{}, err
+	}
+	return recipientJID, nil
+}
+
+// sendAndSave sends a message and saves it: WhatsApp does not echo our own
+// sends back, so it would be missing from every chat.
+func sendAndSave(client *whatsmeow.Client, messageStore *MessageStore, to types.JID, msg *waProto.Message) (string, error) {
+	resp, err := client.SendMessage(context.Background(), to, msg)
+	if err != nil {
+		return "", err
+	}
 	sent := &events.Message{
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{
-				Chat:     recipientJID,
+				Chat:     to,
 				Sender:   client.Store.GetJID().ToNonAD(),
 				IsFromMe: true,
-				IsGroup:  recipientJID.Server == types.GroupServer,
+				IsGroup:  to.Server == types.GroupServer,
 			},
 			ID:        resp.ID,
 			Timestamp: resp.Timestamp,
@@ -359,8 +359,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		Message: msg,
 	}
 	storeEvent(client, messageStore, sent, nil, waLog.Noop)
-
-	return true, fmt.Sprintf("Message sent to %s", recipient), resp.ID
+	return resp.ID, nil
 }
 
 // Extract media info from a message
@@ -863,6 +862,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, watch
 			ID:      id,
 		})
 	}))
+
+	// Handler for sending polls
+	http.HandleFunc("/api/poll", guardAPI(token, pollHandler(client, messageStore)))
 
 	// Handler for downloading media
 	http.HandleFunc("/api/download", guardAPI(token, func(w http.ResponseWriter, r *http.Request) {

@@ -430,6 +430,31 @@ class PhoneStateTests(unittest.TestCase):
         self.assertEqual([c.jid for c in whatsapp.list_chats(label="paid")], ["111@s.whatsapp.net"])
         self.assertEqual(whatsapp.list_chats(label="Old"), [])
 
+    def test_poll_results_list_every_option_with_voters(self):
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.execute("UPDATE messages SET content = '[poll] When: we meet? : Monday / Tuesday / Friday' WHERE id = 'T2'")
+        conn.executemany("INSERT INTO poll_options VALUES ('T2', '120363@g.us', ?, ?)",
+                         [(0, "Monday"), (1, "Tuesday"), (2, "Friday")])
+        conn.commit()
+        conn.close()
+        out = whatsapp.get_poll_results("T2", "120363@g.us")
+        self.assertIn("Poll: When: we meet? \n", out)
+        self.assertIn("2 people voted.", out)
+        self.assertRegex(out, r"- Monday: 2 \(.+, .+\)")
+        self.assertRegex(out, r"- Tuesday: 1 \(.+\)")
+        self.assertIn("- Friday: 0\n", out)
+        self.assertIn("No poll", whatsapp.get_poll_results("T1", "120363@g.us"))
+
+    def test_send_poll_passes_the_pictures_to_the_bridge(self):
+        from unittest import mock
+        reply = mock.Mock(status_code=200, json=lambda: {"success": True, "id": "P1"})
+        with mock.patch.object(whatsapp.requests, "post", return_value=reply) as post:
+            result = whatsapp.send_poll("123@g.us", "Which?", ["A", "B"], True, ["/o/a.jpg", ""])
+        self.assertEqual(result["id"], "P1")
+        self.assertTrue(post.call_args.args[0].endswith("/poll"))
+        self.assertEqual(post.call_args.kwargs["json"], {"recipient": "123@g.us", "question": "Which?",
+                         "options": ["A", "B"], "multiple": True, "images": ["/o/a.jpg", ""]})
+
     def test_messages_show_reactions_votes_and_flags(self):
         out = whatsapp.list_messages(chat_jid="120363@g.us", limit=50)
         self.assertIn("reactions: 👍 2, ❤️ 1", out)

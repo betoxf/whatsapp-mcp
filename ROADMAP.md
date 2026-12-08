@@ -16,6 +16,7 @@ What comes next, from a review (December 2026) of every open issue in [lharries/
 - Indexes, WAL, upserts and versioned migrations for older databases (lharries#39, #278, #286).
 - What needs you: tags and replies, read receipts, muted/archived/pinned chats, unread chats, calls, reactions, poll votes, group changes, stars, labels, forwarded/view-once/disappearing; `wait_for_reply`; phone-side deletes followed (lharries#147 partly).
 - Attachments named with their length; `transcribe_media` with your own command (lharries#84, #289).
+- Polls: send them, single or multiple choice, with a picture per option sent first; `get_poll_results` shows the votes.
 - Real names instead of long numbers: a `contacts` table from the phone's address book, business names and profile names (marked `~`, as WhatsApp does), private IDs (LID) linked to their phone number, kept current on contact and name changes (lharries#9, #48, #66 partly).
 
 ## Next: correctness (bugs people hit every day)
