@@ -75,6 +75,9 @@ func noteAttention(row *msgRow, msg *waE2E.Message, me map[string]bool) {
 		}
 	}
 	row.NonJIDMentions = ci.GetNonJIDMentions()
+	if ci.GetIsForwarded() {
+		row.ForwardedScore = max(ci.GetForwardingScore(), 1)
+	}
 	row.QuotedID = ci.GetStanzaID()
 	if s := ci.GetParticipant(); s != "" && row.QuotedID != "" {
 		if jid, err := types.ParseJID(s); err == nil && me[jid.User] {
@@ -173,23 +176,24 @@ func (store *MessageStore) ApplyReceipt(ids []types.MessageID, kind types.Receip
 	return res.RowsAffected()
 }
 
-// syncChatStateOnce reads every chat's mute, archive and pin settings once:
-// WhatsApp only sends changes, and chats saved before this version have none.
-func syncChatStateOnce(client *whatsmeow.Client, store *MessageStore, logger waLog.Logger) {
+// syncSettingsOnce reads all of some kinds of chat settings once, under a
+// meta key: WhatsApp only sends changes, and chats saved before a version
+// that keeps them have none.
+func syncSettingsOnce(client *whatsmeow.Client, store *MessageStore, logger waLog.Logger, key string, names ...appstate.WAPatchName) {
 	var done string
-	store.db.QueryRow("SELECT value FROM meta WHERE key = 'chat_state_synced'").Scan(&done)
+	store.db.QueryRow("SELECT value FROM meta WHERE key = ?", key).Scan(&done)
 	if done != "" {
 		return
 	}
 	ctx := context.Background()
-	for _, name := range []appstate.WAPatchName{appstate.WAPatchRegularHigh, appstate.WAPatchRegularLow} {
+	for _, name := range names {
 		if err := client.FetchAppState(ctx, name, true, false); err != nil {
 			logger.Warnf("Could not read chat settings (%s): %v", name, err)
 			return
 		}
 	}
-	store.db.Exec("INSERT OR REPLACE INTO meta VALUES ('chat_state_synced', ?)", dbTime(time.Now()))
-	logger.Infof("Read mute, archive and pin settings for all chats")
+	store.db.Exec("INSERT OR REPLACE INTO meta VALUES (?, ?)", key, dbTime(time.Now()))
+	logger.Infof("Read all chat settings (%s)", key)
 }
 
 // handleAttentionEvent saves chat settings and receipts; it reports whether
@@ -206,8 +210,14 @@ func handleAttentionEvent(client *whatsmeow.Client, store *MessageStore, evt any
 	case *events.AppStateSyncComplete:
 		err = store.FinishChatState(v.Name)
 	case *events.Receipt:
+		var n int64
 		if !v.IsFromMe {
-			_, err = store.ApplyReceipt(v.MessageIDs, v.Type, v.Timestamp)
+			n, err = store.ApplyReceipt(v.MessageIDs, v.Type, v.Timestamp)
+			stats.note("receipt", n)
+		} else if v.Type == types.ReceiptTypeReadSelf || v.Type == types.ReceiptTypePlayedSelf {
+			// You read these on your phone or another device
+			n, err = store.MarkReadMessages(v.Chat, v.MessageIDs)
+			stats.note("read_self", n)
 		}
 	default:
 		return false

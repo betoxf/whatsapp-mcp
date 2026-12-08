@@ -105,6 +105,12 @@ class Message:
     filename: Optional[str] = None
     media_seconds: int = 0  # voice notes, audio and video; 0 when not known
     is_voice_note: bool = False
+    starred: bool = False
+    forwarded_score: int = 0
+    view_once: bool = False
+    undecryptable: Optional[str] = None
+    reactions: Optional[str] = None  # filled by format_messages_list
+    votes: Optional[str] = None
 
 @dataclass
 class Chat:
@@ -119,6 +125,10 @@ class Chat:
     muted_until: Optional[str] = None  # "forever" or a local time
     archived: Optional[bool] = None
     pinned: Optional[bool] = None
+    unread_count: Optional[int] = None  # messages since you last read it (counted from when tracking began)
+    marked_unread: Optional[bool] = None
+    disappearing_seconds: Optional[int] = None
+    labels: Optional[str] = None
 
     @property
     def is_group(self) -> bool:
@@ -149,8 +159,10 @@ def _message_columns(cursor) -> str:
                  if "read_at" in have else "NULL, NULL, NULL, 0, 0, 0")
     length = "m.media_seconds, m.is_voice_note" if "media_seconds" in have else "0, 0"
     filename = "m.filename" if "filename" in have else "NULL"
+    more = ("m.starred, m.forwarded_score, m.view_once, m.undecryptable"
+            if "starred" in have else "0, 0, 0, NULL")
     return (f"m.timestamp, m.sender, c.name, m.content, m.is_from_me, c.jid, m.id, m.media_type, {flags}, m.rowid, "
-            f"{attention}, {filename}, {length}")
+            f"{attention}, {filename}, {length}, {more}")
 
 
 def _message(row) -> Message:
@@ -174,6 +186,10 @@ def _message(row) -> Message:
         filename=row[17],
         media_seconds=row[18] or 0,
         is_voice_note=bool(row[19]),
+        starred=bool(row[20]),
+        forwarded_score=row[21] or 0,
+        view_once=bool(row[22]),
+        undecryptable=row[23],
     )
 
 
@@ -195,7 +211,18 @@ def _chat_columns(cursor, last_message: bool = True) -> str:
     """CHAT_COLUMNS plus mute, archive and pin, where the bridge has them (user_version 4)."""
     base = CHAT_COLUMNS if last_message else "c.jid, c.name, c.last_message_time, NULL, NULL, NULL"
     state = "c.muted_until, c.archived, c.pinned" if _has_column(cursor, "chats", "muted_until") else "NULL, NULL, NULL"
-    return f"{base}, {state}"
+    if _has_column(cursor, "chats", "read_until"):
+        more = f"""({UNREAD_COUNT}), c.marked_unread, c.disappearing_seconds,
+            (SELECT group_concat(l.name, ', ') FROM chat_labels cl JOIN labels l ON l.id = cl.label_id AND l.deleted = 0
+             WHERE cl.chat_jid = c.jid)"""
+    else:
+        more = "NULL, NULL, NULL, NULL"
+    return f"{base}, {state}, {more}"
+
+
+# Messages from them since you last read the chat; before tracking began counts as read
+UNREAD_COUNT = """SELECT count(*) FROM messages u WHERE u.chat_jid = c.jid AND u.is_from_me = 0
+    AND u.timestamp > max(COALESCE(c.read_until, ''), (SELECT value FROM meta WHERE key = 'unread_since'))"""
 
 
 def _now_db() -> str:
@@ -228,6 +255,9 @@ def _chat(row) -> Chat:
                 chat.muted = False
         chat.archived = None if archived is None else bool(archived)
         chat.pinned = None if pinned is None else bool(pinned)
+    if len(row) > 9 and row[9] is not None:
+        chat.unread_count, chat.marked_unread = row[9], bool(row[10])
+        chat.disappearing_seconds, chat.labels = row[11], row[12]
     return chat
 
 
@@ -323,6 +353,8 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
 
     if message.is_deleted:
         body = "(deleted)"
+    elif message.undecryptable:
+        body = f"(this computer did not get this message: {message.undecryptable}; it may be readable on the phone)"
     else:
         body = _one_line(message.content)
         if message.is_edited:
@@ -365,7 +397,53 @@ def _marks(message: Message) -> str:
             marks.append("tag without names, likely everyone")
         if message.quotes_me:
             marks.append("replied to you")
+    if message.forwarded_score >= 5:
+        marks.append("forwarded many times")
+    elif message.forwarded_score:
+        marks.append("forwarded")
+    if message.view_once:
+        marks.append("view once")
+    if message.starred:
+        marks.append("starred")
+    if message.reactions:
+        marks.append(f"reactions: {message.reactions}")
+    if message.votes:
+        marks.append(f"votes: {message.votes}")
     return f" [{'; '.join(marks)}]" if marks else ""
+
+
+def _attach_extras(messages: List[Message]) -> None:
+    """Reactions and poll votes for these messages, as short summaries."""
+    if not messages:
+        return
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reactions'")
+        if not cursor.fetchone():
+            return
+        keys = [(m.id, m.chat_jid) for m in messages]
+        where = " OR ".join(["(message_id = ? AND chat_jid = ?)"] * len(keys))
+        flat = [v for k in keys for v in k]
+        by_msg: dict = {}
+        cursor.execute(f"SELECT message_id, chat_jid, emoji, count(*) FROM reactions WHERE {where} "
+                       "GROUP BY 1, 2, 3 ORDER BY 4 DESC", flat)
+        for mid, chat, emoji, n in cursor.fetchall():
+            by_msg.setdefault((mid, chat), []).append(f"{emoji} {n}")
+        votes: dict = {}
+        cursor.execute(f"SELECT poll_id, chat_jid, options FROM poll_votes WHERE "
+                       f"{where.replace('message_id', 'poll_id')}", flat)
+        for pid, chat, options in cursor.fetchall():
+            tally = votes.setdefault((pid, chat), {})
+            for name in json.loads(options):
+                tally[name] = tally.get(name, 0) + 1
+        for m in messages:
+            if (m.id, m.chat_jid) in by_msg:
+                m.reactions = ", ".join(by_msg[(m.id, m.chat_jid)])
+            if (m.id, m.chat_jid) in votes:
+                m.votes = ", ".join(f"{k} {v}" for k, v in sorted(votes[(m.id, m.chat_jid)].items(), key=lambda kv: -kv[1]))
+    finally:
+        conn.close()
 
 
 def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
@@ -374,6 +452,8 @@ def format_messages_list(messages: List[Message], show_chat_info: bool = True) -
         output += "No messages to display."
         return output
 
+    for i in range(0, len(messages), 400):  # SQLite allows 999 bound values
+        _attach_extras(messages[i:i + 400])
     for message in messages:
         output += format_message(message, show_chat_info)
     if any(m.media_type and not m.is_deleted for m in messages):
@@ -390,7 +470,8 @@ def list_messages(
     page: int = 0,
     include_context: bool = False,
     context_before: int = 1,
-    context_after: int = 1
+    context_after: int = 1,
+    starred: bool = False,
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     limit, page = _clamp(limit, page)
@@ -425,6 +506,9 @@ def list_messages(
         if query:
             where_clauses.append("LOWER(m.content) LIKE LOWER(?) ESCAPE '\\'")
             params.append(f"%{_like(query)}%")
+
+        if starred:
+            where_clauses.append("m.starred = 1")
 
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
@@ -542,6 +626,8 @@ def list_chats(
     muted: Optional[bool] = None,
     groups_only: bool = False,
     people_only: bool = False,
+    unread: Optional[bool] = None,
+    label: Optional[str] = None,
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
@@ -561,6 +647,14 @@ def list_chats(
         if muted is not None:
             where_clauses.append(MUTED_NOW if muted else NOT_MUTED_NOW)
             params.append(_now_db())
+        if (unread is not None or label) and not _has_column(cursor, "chats", "read_until"):
+            raise RuntimeError("This bridge does not save unread chats and labels yet: update and restart it")
+        if unread is not None:
+            where_clauses.append(f"{'' if unread else 'NOT '}(c.marked_unread = 1 OR ({UNREAD_COUNT}) > 0)")
+        if label:
+            where_clauses.append("""EXISTS (SELECT 1 FROM chat_labels cl JOIN labels l ON l.id = cl.label_id
+                WHERE cl.chat_jid = c.jid AND l.deleted = 0 AND LOWER(l.name) = LOWER(?))""")
+            params.append(label)
         if groups_only:
             where_clauses.append("c.jid LIKE '%@g.us'")
         if people_only:
@@ -1013,3 +1107,85 @@ def media_type_of(message_id: str, chat_jid: str) -> Optional[str]:
         return row[0] if row else None
     finally:
         conn.close()
+
+
+def list_calls(after: Optional[str] = None, limit: int = 20, page: int = 0) -> str:
+    """Calls as WhatsApp reported them, newest first."""
+    limit, page = _clamp(limit, page)
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calls'")
+        if not cursor.fetchone():
+            return "This bridge does not save calls yet: update and restart it."
+        where, params = "", []
+        if after:
+            where, params = "WHERE offered_at > ?", [_db_time(after, 'after')]
+        cursor.execute(f"""SELECT call_id, caller, group_jid, is_video, is_group, offered_at, accepted_at,
+            rejected_at, ended_at, end_reason FROM calls {where}
+            ORDER BY offered_at DESC LIMIT ? OFFSET ?""", (*params, limit, page * limit))
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return "No calls saved (calls are saved from when the bridge started keeping them)."
+    out = ""
+    for call_id, caller, group_jid, video, group, offered, accepted, rejected, ended, reason in rows:
+        kind = ("group " if group else "") + ("video call" if video else "voice call")
+        line = f"[{_local_time(offered):%Y-%m-%d %H:%M}] {kind} from {_one_line(get_sender_name(caller))}"
+        if group_jid:
+            line += f" in {group_jid}"
+        if accepted:
+            line += f"; answered {_local_time(accepted):%H:%M}"
+        if rejected:
+            line += f"; declined {_local_time(rejected):%H:%M}"
+        if ended:
+            line += f"; ended {_local_time(ended):%H:%M}" + (f" ({reason})" if reason else "")
+        if not (accepted or rejected):
+            line += "; no answer seen by this computer"
+        out += line + f" [Call ID: {call_id}]\n"
+    return out
+
+
+def _bridge_get(path: str, params: Optional[dict] = None):
+    try:
+        r = requests.get(f"{WHATSAPP_API_BASE_URL}/{path}", params=params, headers=_bridge_headers(), timeout=30)
+    except requests.RequestException as e:
+        raise RuntimeError(f"Could not reach the WhatsApp bridge: {e}")
+    if r.status_code != 200:
+        raise RuntimeError(r.text.strip() or f"HTTP {r.status_code}")
+    return r.json()
+
+
+def get_group_info(group_jid: str) -> dict:
+    """Members (with names), admins, description and settings, plus recent changes."""
+    info = _bridge_get("group", {"jid": group_jid})
+    for m in info.get("members") or []:
+        m["name"] = get_sender_name(m.get("phone") or m["jid"].split('@')[0])
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'group_changes'")
+        changes = []
+        if cursor.fetchone():
+            cursor.execute("SELECT at, by, kind, detail FROM group_changes WHERE group_jid = ? ORDER BY at DESC LIMIT 20",
+                           (group_jid,))
+            for at, by, kind, detail in cursor.fetchall():
+                if kind in ("joined", "left", "made admin", "no longer admin"):
+                    detail = ", ".join(get_sender_name(u) for u in detail.split(",") if u)
+                changes.append({"when": f"{_local_time(at):%Y-%m-%d %H:%M}", "by": get_sender_name(by) if by else None,
+                                "change": kind, "detail": detail})
+    finally:
+        conn.close()
+    info["recent_changes"] = changes
+    return info
+
+
+def get_contact_info(jid: str) -> dict:
+    info = _bridge_get("person", {"jid": jid if '@' in jid else jid.lstrip('+') + "@s.whatsapp.net"})
+    info["name"] = get_sender_name(jid)
+    return info
+
+
+def list_blocked() -> List[dict]:
+    return [{"number": u, "name": get_sender_name(u)} for u in _bridge_get("blocklist")]
