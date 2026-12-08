@@ -54,6 +54,7 @@ database, so an existing install [moves over](#moving-over-from-lharrieswhatsapp
 | Keeps edits and deletes | An edit replaces the text and a delete removes it, but only when the person who wrote the message made it. |
 | Opens media | Each message says what it carries ("voice note 1:15", a document's name), so the agent decides what to download, look at or transcribe. |
 | Sends files and voice | Images, videos and documents, and any audio as a playable voice message (ffmpeg converts it). |
+| Sends polls | Polls people answer with a tap, single or multiple choice, optionally with a picture for each option; `get_poll_results` shows who picked what. |
 | Correct times | Times are stored in UTC and shown in your time zone, so "after Monday 9 AM" means what you think. |
 | Fast lists | Indexes and one row per chat: listing chats or a chat's history takes milliseconds on tens of thousands of messages. |
 | Starts by itself | The MCP server starts the bridge when a tool needs it and stops it when it exits. |
@@ -186,6 +187,8 @@ it wants to send, your MCP client asks you first, unless you have told it not to
 | `send_message` | Sends text to a phone number or a group JID. |
 | `send_file` | Sends an image, video, document or raw audio from the outbox. |
 | `send_audio_message` | Sends audio from the outbox as a voice message, converting it with ffmpeg when it isn't Ogg Opus. |
+| `send_poll` | Sends a poll with 2 to 12 options. With pictures, each one goes first captioned "1. Option", then the poll with the same numbered options (WhatsApp polls can't hold pictures). |
+| `get_poll_results` | Each option of a poll with how many picked it and who. |
 
 To send a file, the agent copies it into `whatsapp-bridge/outbox/` first. Anything else is refused, unless you allow
 more folders with `WHATSAPP_MEDIA_ROOTS`.
@@ -312,7 +315,7 @@ Into `whatsapp-bridge/store/messages.db` on your computer. They reach a model on
 reads them, and then only what that tool returns.
 
 **Can the agent send without asking me?**
-Only if your MCP client lets it. Keep approval on for `send_message`, `send_file` and `send_audio_message`, or set
+Only if your MCP client lets it. Keep approval on for `send_message`, `send_file`, `send_audio_message` and `send_poll`, or set
 `WHATSAPP_READ_ONLY=1`, or limit recipients with `WHATSAPP_ALLOWED_RECIPIENTS`.
 
 **Does it see messages from before I linked it?**

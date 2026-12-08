@@ -1189,3 +1189,62 @@ def get_contact_info(jid: str) -> dict:
 
 def list_blocked() -> List[dict]:
     return [{"number": u, "name": get_sender_name(u)} for u in _bridge_get("blocklist")]
+
+
+def send_poll(recipient: str, question: str, options: List[str], allow_multiple: bool = False,
+              image_paths: Optional[List[str]] = None) -> dict:
+    """Ask the bridge to send a poll, with its pictures first if there are any."""
+    payload = {"recipient": recipient, "question": question, "options": options, "multiple": allow_multiple}
+    if image_paths:
+        payload["images"] = image_paths
+    try:
+        r = requests.post(f"{WHATSAPP_API_BASE_URL}/poll", json=payload, headers=_bridge_headers(), timeout=600)
+    except requests.RequestException as e:
+        return {"success": False, "message": f"Could not reach the WhatsApp bridge: {e}"}
+    if r.status_code == 404:
+        return {"success": False, "message": "This bridge cannot send polls yet: update and restart it."}
+    try:
+        return r.json()
+    except ValueError:
+        return {"success": False, "message": r.text.strip() or f"HTTP {r.status_code}"}
+
+
+def get_poll_results(message_id: str, chat_jid: str) -> str:
+    """A poll's options in order, with how many picked each and who."""
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'poll_options'")
+        if not cursor.fetchone():
+            return "This bridge does not save polls yet: update and restart it."
+        cursor.execute("SELECT name FROM poll_options WHERE poll_id = ? AND chat_jid = ? ORDER BY idx",
+                       (message_id, chat_jid))
+        options = [row[0] for row in cursor.fetchall()]
+        cursor.execute("SELECT voter, options FROM poll_votes WHERE poll_id = ? AND chat_jid = ? ORDER BY at",
+                       (message_id, chat_jid))
+        votes = cursor.fetchall()
+        cursor.execute("SELECT content FROM messages WHERE id = ? AND chat_jid = ?", (message_id, chat_jid))
+        row = cursor.fetchone()
+        # Your own vote comes from your phone number or private ID
+        mine = set()
+        for voter, _ in votes:
+            cursor.execute("SELECT 1 FROM messages WHERE is_from_me = 1 AND sender = ? LIMIT 1", (voter,))
+            if cursor.fetchone():
+                mine.add(voter)
+    finally:
+        conn.close()
+    if not options:
+        return (f"No poll {message_id} in {chat_jid} is known: polls are only known from when the "
+                "bridge began saving them.")
+    voters: dict = {name: [] for name in options}
+    for voter, chosen in votes:
+        for name in json.loads(chosen):
+            voters.setdefault(name, []).append("you" if voter in mine else _one_line(get_sender_name(voter)))
+    question = row[0] if row and row[0] else message_id
+    # Saved as "[poll] question: option / option"
+    question = question.removeprefix("[poll] ").removesuffix(": " + " / ".join(options))
+    out = f"Poll: {_one_line(question)}\n"
+    out += f"{len(votes)} {'person' if len(votes) == 1 else 'people'} voted.\n"
+    for name, who in voters.items():
+        out += f"- {name}: {len(who)}" + (f" ({', '.join(who)})" if who else "") + "\n"
+    return out

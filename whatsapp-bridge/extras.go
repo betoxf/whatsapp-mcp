@@ -59,8 +59,33 @@ func (store *MessageStore) SavePollOptions(pollID, chat string, names []string) 
 	return nil
 }
 
+// pollChat is the chat a poll was saved under. In a chat with one person a
+// vote can arrive under their private ID (LID) while the poll was saved under
+// the phone number, or the other way round.
+func (store *MessageStore) pollChat(pollID, chat string) string {
+	rows, err := store.db.Query("SELECT DISTINCT chat_jid FROM poll_options WHERE poll_id = ?", pollID)
+	if err != nil {
+		return chat
+	}
+	defer rows.Close()
+	var chats []string
+	for rows.Next() {
+		var c string
+		rows.Scan(&c)
+		if c == chat {
+			return chat
+		}
+		chats = append(chats, c)
+	}
+	if len(chats) == 1 && !strings.HasSuffix(chat, "@g.us") && !strings.HasSuffix(chats[0], "@g.us") {
+		return chats[0]
+	}
+	return chat
+}
+
 // SavePollVote keeps a person's latest vote; a vote with no options withdraws it.
 func (store *MessageStore) SavePollVote(pollID, chat, voter string, hashes [][]byte, at time.Time) (int64, error) {
+	chat = store.pollChat(pollID, chat)
 	if len(hashes) == 0 {
 		return store.exec("DELETE FROM poll_votes WHERE poll_id = ? AND chat_jid = ? AND voter = ?", pollID, chat, voter)
 	}

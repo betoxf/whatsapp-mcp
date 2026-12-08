@@ -27,6 +27,8 @@ from whatsapp import (
     get_group_info as whatsapp_get_group_info,
     get_contact_info as whatsapp_get_contact_info,
     list_blocked as whatsapp_list_blocked,
+    send_poll as whatsapp_send_poll,
+    get_poll_results as whatsapp_get_poll_results,
 )
 import asyncio
 import os
@@ -454,6 +456,52 @@ def list_blocked_contacts() -> List[Dict[str, Any]]:
         return whatsapp_list_blocked()
     except RuntimeError as e:
         return [{"error": str(e)}]
+
+@mcp.tool()
+@needs_bridge
+def send_poll(
+    recipient: str,
+    question: str,
+    options: List[str],
+    allow_multiple: bool = False,
+    image_paths: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Send a WhatsApp poll people answer with a tap. For group chats use the JID.
+
+    WhatsApp polls cannot hold pictures, so to show pictures give one per option in
+    image_paths: each picture is sent first with its option's name as the caption
+    ("1. Red truck"), then the poll with the same numbered options.
+
+    Args:
+        recipient: A phone number with country code but no + or other symbols, or a JID
+                   (a person's "...@s.whatsapp.net" or a group's "...@g.us")
+        question: The poll question
+        options: 2 to 12 different options
+        allow_multiple: Let people pick more than one option (default: just one)
+        image_paths: Optional, one picture path per option, in the same order; use "" for an
+                     option without a picture. Pictures are only sent from the bridge's outbox
+                     folder (whatsapp-bridge/outbox) or the folders in WHATSAPP_MEDIA_ROOTS.
+
+    Returns:
+        success, a status message, the poll's message ID (for get_poll_results) and the
+        picture message IDs
+    """
+    return whatsapp_send_poll(recipient, question, options, allow_multiple, image_paths)
+
+
+@mcp.tool()
+@needs_bridge
+def get_poll_results(message_id: str, chat_jid: str) -> str:
+    """How a poll is going: each option with how many picked it and who. Works for polls you
+    sent and polls others sent, as long as the bridge saw the poll (votes arrive live; use
+    wait_for_reply to wait for activity in the chat).
+
+    Args:
+        message_id: The poll's message ID (from send_poll or list_messages)
+        chat_jid: The chat the poll is in
+    """
+    return whatsapp_get_poll_results(message_id, chat_jid)
+
 
 if __name__ == "__main__":
     # Start the bridge on demand; it stops when this server exits
