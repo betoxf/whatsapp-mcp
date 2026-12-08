@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -201,5 +202,15 @@ func TestForwardedAndViewOnce(t *testing.T) {
 	s.Apply(c)
 	if count(t, s, "SELECT count(*) FROM messages WHERE forwarded_score = 7 AND view_once = 1") != 1 {
 		t.Fatal("forwarded or view once not saved")
+	}
+}
+
+func TestBlockedNumbersOncePerPerson(t *testing.T) {
+	pn := types.JID{User: "15550001", Server: types.DefaultUserServer}
+	lid := types.JID{User: "9990001", Server: types.HiddenUserServer}
+	other := types.JID{User: "15550002", Server: types.DefaultUserServer}
+	got := blockedNumbers([]types.BlocklistItem{{PN: pn}, {PN: pn, LID: lid}, {LID: lid}, {PN: other}})
+	if strings.Join(got, ",") != "15550001,15550002" {
+		t.Fatalf("got %v", got)
 	}
 }
