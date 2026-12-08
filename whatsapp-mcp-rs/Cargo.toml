@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/types", "crates/store", "crates/security", "crates/client", "crates/server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Versions are pinned: whatsapp-rust is pre-1.0 and breaks its API between releases
+[workspace.dependencies]
+wa-types = { path = "crates/types" }
+wa-store = { path = "crates/store" }
+wa-security = { path = "crates/security" }
+wa-client = { path = "crates/client" }
+whatsapp-rust = "=0.8.0"
+rmcp = { version = "=3.12.1", features = ["server", "macros", "transport-io", "schemars"] }
+# Must use the same libsqlite3-sys (0.40) as whatsapp-rust's own store
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+tokio = { version = "1.54", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1.2"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

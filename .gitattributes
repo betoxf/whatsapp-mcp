@@ -1,0 +1,2 @@
+# Fixtures compared byte for byte in tests
+whatsapp-mcp-rs/crates/store/tests/*.sql text eol=lf
