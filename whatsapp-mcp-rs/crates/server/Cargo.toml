@@ -1,0 +1,24 @@
+[package]
+name = "whatsapp-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "whatsapp-mcp"
+path = "src/main.rs"
+
+[dependencies]
+wa-types.workspace = true
+wa-store.workspace = true
+wa-security.workspace = true
+wa-client.workspace = true
+rmcp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+log.workspace = true

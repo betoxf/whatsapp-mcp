@@ -9,3 +9,8 @@ __pycache__/
 .venv/
 .DS_Store
 whatsapp-bridge/outbox/
+
+# Rust prototype: build output, and its own store (login keys, messages)
+whatsapp-mcp-rs/target/
+whatsapp-mcp-rs/store/
+whatsapp-mcp-rs/outbox/
