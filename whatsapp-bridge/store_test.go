@@ -233,11 +233,15 @@ func TestMigrationFromAnOlderDatabase(t *testing.T) {
 		}
 		var version int
 		s.db.QueryRow("PRAGMA user_version").Scan(&version)
-		if version != 3 {
+		if version != 5 {
 			t.Fatalf("user_version = %d", version)
 		}
 		if _, err := s.db.Exec("SELECT jid, phone, name, source FROM contacts"); err != nil {
 			t.Fatalf("contacts table: %v", err)
+		}
+		var since string
+		if s.db.QueryRow("SELECT value FROM meta WHERE key = 'attention_since'").Scan(&since); since == "" {
+			t.Fatal("no attention_since")
 		}
 		got := map[string]string{}
 		rows, _ := s.db.Query("SELECT id, timestamp || '' FROM messages")

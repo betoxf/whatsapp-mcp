@@ -205,5 +205,166 @@ class ContactNameTests(CurrentSchemaTests):
         self.assertEqual([c.name for c in whatsapp.search_contacts("ali")], ["Alice"])
 
 
+# What the bridge saves from user_version 4: tags, replies, receipts, chat settings
+ATTENTION = """
+ALTER TABLE messages ADD COLUMN mentions_me BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN non_jid_mentions INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN quoted_id TEXT;
+ALTER TABLE messages ADD COLUMN quotes_me BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN delivered_at TIMESTAMP;
+ALTER TABLE messages ADD COLUMN read_at TIMESTAMP;
+ALTER TABLE messages ADD COLUMN played_at TIMESTAMP;
+ALTER TABLE chats ADD COLUMN muted_until TEXT;
+ALTER TABLE chats ADD COLUMN archived BOOLEAN;
+ALTER TABLE chats ADD COLUMN pinned BOOLEAN;
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+INSERT INTO meta VALUES ('attention_since', '2026-12-08 00:00:00+00:00');
+UPDATE chats SET muted_until = 'forever', archived = 1, pinned = 0 WHERE jid = '120363@g.us';
+UPDATE chats SET muted_until = '2000-01-01 00:00:00+00:00', archived = 0, pinned = 1 WHERE jid = '111@s.whatsapp.net';
+INSERT INTO chats VALUES ('222@s.whatsapp.net', 'Carol', '2026-12-08 11:00:00+00:00', '2999-01-01 00:00:00+00:00', 0, 0);
+INSERT INTO chats VALUES ('333@lid', 'Dan', '2026-12-08 11:00:00+00:00', NULL, NULL, NULL);
+INSERT INTO chats VALUES ('333@s.whatsapp.net', 'Dan', '2026-12-08 11:00:00+00:00', NULL, NULL, NULL);
+CREATE TABLE contacts (jid TEXT PRIMARY KEY, phone TEXT, name TEXT NOT NULL, source TEXT NOT NULL);
+INSERT INTO contacts VALUES ('333@lid', '333', 'Dan', 'contact'), ('333@s.whatsapp.net', '333', 'Dan', 'contact');
+INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, mentions_me, non_jid_mentions, quotes_me) VALUES
+  ('T1', '120363@g.us', '111', '@me look', '2026-12-08 09:30:00+00:00', 0, '', 1, 0, 0),
+  ('T2', '120363@g.us', '111', '@all meeting', '2026-12-08 09:40:00+00:00', 0, '', 0, 1, 0),
+  ('T3', '120363@g.us', '111', 'yes to you', '2026-12-08 09:50:00+00:00', 0, '', 0, 0, 1);
+INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, delivered_at, read_at) VALUES
+  ('D1', '333@s.whatsapp.net', '999', 'are you coming?', '2026-12-08 11:00:00+00:00', 1, '', '2026-12-08 11:00:05+00:00', '2026-12-08 11:02:00+00:00');
+"""
+
+
+class AttentionTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.dir.name, "messages.db")
+        conn = sqlite3.connect(self.db)
+        conn.executescript(CURRENT + ATTENTION)
+        conn.close()
+        self._old = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = self.db
+
+    def tearDown(self):
+        whatsapp.MESSAGES_DB_PATH = self._old
+        self.dir.cleanup()
+
+    def add(self, sql):
+        conn = sqlite3.connect(self.db)
+        conn.execute(sql)
+        conn.commit()
+        conn.close()
+
+    def test_chats_say_muted_archived_pinned(self):
+        chats = {c.jid: c for c in whatsapp.list_chats(limit=50)}
+        team, alice, carol, dan = (chats[j] for j in ("120363@g.us", "111@s.whatsapp.net", "222@s.whatsapp.net", "333@lid"))
+        self.assertEqual((team.muted, team.muted_until, team.archived, team.pinned), (True, "forever", True, False))
+        self.assertEqual((alice.muted, alice.pinned), (False, True))  # the mute ended in 2000
+        self.assertTrue(carol.muted)
+        self.assertIsNone(dan.muted)  # not read from WhatsApp yet
+
+    def test_filters(self):
+        self.assertEqual({c.jid for c in whatsapp.list_chats(muted=True)}, {"120363@g.us", "222@s.whatsapp.net"})
+        self.assertEqual({c.jid for c in whatsapp.list_chats(muted=False)}, {"111@s.whatsapp.net"})
+        self.assertEqual([c.jid for c in whatsapp.list_chats(archived=True)], ["120363@g.us"])
+        self.assertEqual([c.jid for c in whatsapp.list_chats(muted=True, people_only=True)], ["222@s.whatsapp.net"])
+        self.assertEqual([c.jid for c in whatsapp.list_chats(muted=True, groups_only=True)], ["120363@g.us"])
+
+    def test_mentions(self):
+        out = whatsapp.list_mentions()
+        self.assertIn("since", out)
+        for text, mark in (("@me look", "tagged you"), ("@all meeting", "likely everyone"), ("yes to you", "replied to you")):
+            self.assertIn(text, out)
+            self.assertIn(mark, out)
+        self.assertNotIn("yes to you", whatsapp.list_mentions(include_replies=False))
+        self.assertNotIn("@me look", whatsapp.list_mentions(after="2026-12-08T09:35:00+00:00"))
+
+    def test_your_messages_show_receipts(self):
+        out = whatsapp.list_messages(chat_jid="333@s.whatsapp.net")
+        self.assertIn("[read ", out)
+
+    def test_wait_finds_a_reply_in_the_persons_other_chat(self):
+        replies, mine = whatsapp.reply_status("333@s.whatsapp.net")
+        self.assertEqual((replies, mine.id), ([], "D1"))
+        self.assertIn("read", whatsapp.describe_wait("333@s.whatsapp.net", replies, mine, 5))
+        # They answer from their private-ID chat
+        self.add("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) "
+                 "VALUES ('R1', '333@lid', '333', 'on my way', '2026-12-08 11:05:00+00:00', 0)")
+        replies, _ = whatsapp.reply_status("333@s.whatsapp.net")
+        self.assertEqual([m.id for m in replies], ["R1"])
+        self.assertIn("on my way", whatsapp.describe_wait("333@s.whatsapp.net", replies, None, 5))
+
+    def test_wait_without_a_message_of_yours_starts_now(self):
+        replies, mine = whatsapp.reply_status("222@s.whatsapp.net", "2026-12-08 12:00:00+00:00")
+        self.assertEqual((replies, mine), ([], None))
+
+    def test_typing_and_last_seen_are_described(self):
+        out = whatsapp.describe_presence({"state": "recording", "at": "2026-12-08T11:04:00Z"},
+                                         {"online": False, "last_seen": "2026-12-08T11:00:00Z"})
+        self.assertIn("recording", out)
+        self.assertIn("Last seen", out)
+        self.assertEqual(whatsapp.describe_presence(None, {"online": False, "last_seen": "0001-01-01T00:00:00Z"}), "")
+
+    def test_older_database_refuses_filters_but_lists(self):
+        whatsapp.MESSAGES_DB_PATH = os.path.join(self.dir.name, "old.db")
+        conn = sqlite3.connect(whatsapp.MESSAGES_DB_PATH)
+        conn.executescript(CURRENT)
+        conn.close()
+        self.assertIsNone(whatsapp.list_chats()[0].muted)
+        with self.assertRaises(RuntimeError):
+            whatsapp.list_chats(muted=True)
+        self.assertIn("update", whatsapp.list_mentions())
+
+
+class MediaTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        db = os.path.join(self.dir.name, "messages.db")
+        conn = sqlite3.connect(db)
+        conn.executescript(CURRENT + ATTENTION + """
+ALTER TABLE messages ADD COLUMN media_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN is_voice_note BOOLEAN NOT NULL DEFAULT 0;
+INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, media_seconds, is_voice_note) VALUES
+  ('V1', '111@s.whatsapp.net', '111', '', '2026-12-08 12:00:00+00:00', 0, 'audio', 'audio_1.ogg', 75, 1),
+  ('F1', '111@s.whatsapp.net', '111', '', '2026-12-08 12:01:00+00:00', 0, 'document', 'invoice.pdf', 0, 0),
+  ('I1', '111@s.whatsapp.net', '111', 'look', '2026-12-08 12:02:00+00:00', 0, 'image', 'image_1.jpg', 0, 0);
+""")
+        conn.close()
+        self._old = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = db
+        self.file = os.path.join(self.dir.name, "voice.ogg")
+        open(self.file, "w").close()
+
+    def tearDown(self):
+        whatsapp.MESSAGES_DB_PATH = self._old
+        os.environ.pop("WHATSAPP_TRANSCRIBE_COMMAND", None)
+        self.dir.cleanup()
+
+    def test_attachments_say_what_they_are_and_how_to_open_them(self):
+        out = whatsapp.list_messages(chat_jid="111@s.whatsapp.net", after="2026-12-08T11:59:00+00:00")
+        self.assertIn("[voice note 1:15 - Message ID: V1", out)
+        self.assertIn('[document "invoice.pdf" - Message ID: F1', out)
+        self.assertIn("[image - Message ID: I1", out)
+        self.assertNotIn("image_1.jpg", out)
+        self.assertIn("download_media", out)
+        self.assertNotIn("download_media", whatsapp.list_messages(chat_jid="120363@g.us"))
+
+    def transcribe(self, message_id):
+        import asyncio
+        import main
+        main.ensure_bridge = lambda: None
+        main.whatsapp_download_media = lambda m, c: self.file
+        return asyncio.run(main.transcribe_media(message_id, "111@s.whatsapp.net"))
+
+    def test_transcribe_runs_the_configured_command(self):
+        self.assertIn("No transcription command", self.transcribe("V1"))
+        os.environ["WHATSAPP_TRANSCRIBE_COMMAND"] = "echo said:"
+        out = self.transcribe("V1")
+        self.assertIn("said: " + self.file, out)
+        self.assertIn("has no voice note", self.transcribe("F1"))
+        os.environ["WHATSAPP_TRANSCRIBE_COMMAND"] = "false"
+        self.assertIn("failed", self.transcribe("V1"))
+
+
 if __name__ == "__main__":
     unittest.main()

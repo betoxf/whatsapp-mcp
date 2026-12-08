@@ -94,6 +94,17 @@ class Message:
     media_type: Optional[str] = None
     is_edited: bool = False
     is_deleted: bool = False
+    # Your messages: when they were delivered, read and played (None = no receipt yet)
+    delivered_at: Optional[datetime] = None
+    read_at: Optional[datetime] = None
+    played_at: Optional[datetime] = None
+    # Their messages: tags you, tags without names (likely everyone), replies to you
+    mentions_me: bool = False
+    non_jid_mentions: int = 0
+    quotes_me: bool = False
+    filename: Optional[str] = None
+    media_seconds: int = 0  # voice notes, audio and video; 0 when not known
+    is_voice_note: bool = False
 
 @dataclass
 class Chat:
@@ -103,6 +114,11 @@ class Chat:
     last_message: Optional[str] = None
     last_sender: Optional[str] = None
     last_is_from_me: Optional[bool] = None
+    # None until the bridge has read the chat's settings from WhatsApp
+    muted: Optional[bool] = None
+    muted_until: Optional[str] = None  # "forever" or a local time
+    archived: Optional[bool] = None
+    pinned: Optional[bool] = None
 
     @property
     def is_group(self) -> bool:
@@ -129,7 +145,12 @@ def _message_columns(cursor) -> str:
     cursor.execute("PRAGMA table_info(messages)")
     have = {row[1] for row in cursor.fetchall()}
     flags = "m.is_edited, m.is_deleted" if {"is_edited", "is_deleted"} <= have else "0, 0"
-    return f"m.timestamp, m.sender, c.name, m.content, m.is_from_me, c.jid, m.id, m.media_type, {flags}, m.rowid"
+    attention = ("m.delivered_at, m.read_at, m.played_at, m.mentions_me, m.non_jid_mentions, m.quotes_me"
+                 if "read_at" in have else "NULL, NULL, NULL, 0, 0, 0")
+    length = "m.media_seconds, m.is_voice_note" if "media_seconds" in have else "0, 0"
+    filename = "m.filename" if "filename" in have else "NULL"
+    return (f"m.timestamp, m.sender, c.name, m.content, m.is_from_me, c.jid, m.id, m.media_type, {flags}, m.rowid, "
+            f"{attention}, {filename}, {length}")
 
 
 def _message(row) -> Message:
@@ -144,6 +165,15 @@ def _message(row) -> Message:
         media_type=row[7],
         is_edited=bool(row[8]),
         is_deleted=bool(row[9]),
+        delivered_at=_local_time(row[11]),
+        read_at=_local_time(row[12]),
+        played_at=_local_time(row[13]),
+        mentions_me=bool(row[14]),
+        non_jid_mentions=row[15] or 0,
+        quotes_me=bool(row[16]),
+        filename=row[17],
+        media_seconds=row[18] or 0,
+        is_voice_note=bool(row[19]),
     )
 
 
@@ -156,8 +186,29 @@ LAST_MESSAGE_JOIN = """
 CHAT_COLUMNS = "c.jid, c.name, c.last_message_time, m.content, m.sender, m.is_from_me"
 
 
+def _has_column(cursor, table: str, column: str) -> bool:
+    cursor.execute(f"PRAGMA table_info({table})")
+    return any(row[1] == column for row in cursor.fetchall())
+
+
+def _chat_columns(cursor, last_message: bool = True) -> str:
+    """CHAT_COLUMNS plus mute, archive and pin, where the bridge has them (user_version 4)."""
+    base = CHAT_COLUMNS if last_message else "c.jid, c.name, c.last_message_time, NULL, NULL, NULL"
+    state = "c.muted_until, c.archived, c.pinned" if _has_column(cursor, "chats", "muted_until") else "NULL, NULL, NULL"
+    return f"{base}, {state}"
+
+
+def _now_db() -> str:
+    return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S+00:00')
+
+
+# Muted now: forever, or until a time still ahead. NULL (not read yet) is neither.
+MUTED_NOW = "(c.muted_until = 'forever' OR c.muted_until > ?)"
+NOT_MUTED_NOW = "(c.muted_until = '' OR (c.muted_until != 'forever' AND c.muted_until <= ?))"
+
+
 def _chat(row) -> Chat:
-    return Chat(
+    chat = Chat(
         jid=row[0],
         name=row[1],
         last_message_time=_local_time(row[2]),
@@ -165,6 +216,19 @@ def _chat(row) -> Chat:
         last_sender=row[4],
         last_is_from_me=None if row[5] is None else bool(row[5]),
     )
+    if len(row) > 6:
+        muted_until, archived, pinned = row[6], row[7], row[8]
+        if muted_until is not None:
+            if muted_until == "forever":
+                chat.muted, chat.muted_until = True, "forever"
+            elif muted_until and muted_until > _now_db():
+                chat.muted = True
+                chat.muted_until = f"{_local_time(muted_until):%Y-%m-%d %H:%M}"
+            else:
+                chat.muted = False
+        chat.archived = None if archived is None else bool(archived)
+        chat.pinned = None if pinned is None else bool(pinned)
+    return chat
 
 
 def _has_contacts(cursor) -> bool:
@@ -253,7 +317,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     # Every message shows its ID, so it can be passed to get_message_context
     # or download_media
     if message.media_type:
-        content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
+        content_prefix = f"[{_media_label(message)} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     else:
         content_prefix = f"[Message ID: {message.id}] "
 
@@ -263,6 +327,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         body = _one_line(message.content)
         if message.is_edited:
             body += " (edited)"
+    body += _marks(message)
 
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
@@ -270,6 +335,38 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     except Exception as e:
         _log(f"Error formatting message: {e}")
     return output
+
+def _media_label(message: Message) -> str:
+    """What the attachment is, so the agent can decide whether to open or transcribe it."""
+    kind = "voice note" if message.is_voice_note else message.media_type
+    if message.media_seconds:
+        kind += f" {message.media_seconds // 60}:{message.media_seconds % 60:02d}"
+    if message.media_type == "document" and message.filename:
+        kind += f' "{_one_line(message.filename)}"'
+    return kind
+
+
+MEDIA_HINT = ("(Attachments: download_media(message_id, chat_jid) saves one as a local file to look at; "
+              "transcribe_media(message_id, chat_jid) writes down what a voice note, audio or video says.)\n")
+
+
+def _marks(message: Message) -> str:
+    """Receipts on your messages; tags and replies on theirs."""
+    marks = []
+    if message.is_from_me:
+        for word, when in (("played", message.played_at), ("read", message.read_at), ("delivered", message.delivered_at)):
+            if when:
+                marks.append(f"{word} {when:%Y-%m-%d %H:%M}")
+                break
+    else:
+        if message.mentions_me:
+            marks.append("tagged you")
+        if message.non_jid_mentions:
+            marks.append("tag without names, likely everyone")
+        if message.quotes_me:
+            marks.append("replied to you")
+    return f" [{'; '.join(marks)}]" if marks else ""
+
 
 def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
     output = ""
@@ -279,6 +376,8 @@ def format_messages_list(messages: List[Message], show_chat_info: bool = True) -
 
     for message in messages:
         output += format_message(message, show_chat_info)
+    if any(m.media_type and not m.is_deleted for m in messages):
+        output += MEDIA_HINT
     return output
 
 def list_messages(
@@ -438,17 +537,34 @@ def list_chats(
     limit: int = 20,
     page: int = 0,
     include_last_message: bool = True,
-    sort_by: str = "last_active"
+    sort_by: str = "last_active",
+    archived: Optional[bool] = None,
+    muted: Optional[bool] = None,
+    groups_only: bool = False,
+    people_only: bool = False,
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
 
-        query_parts = [f"SELECT {CHAT_COLUMNS} FROM chats c {LAST_MESSAGE_JOIN}"]
+        query_parts = [f"SELECT {_chat_columns(cursor)} FROM chats c {LAST_MESSAGE_JOIN}"]
 
         where_clauses = []
         params = []
+
+        if (archived is not None or muted is not None) and not _has_column(cursor, "chats", "muted_until"):
+            raise RuntimeError("This bridge does not save muted and archived chats yet: update and restart it")
+        if archived is not None:
+            where_clauses.append("c.archived = ?")
+            params.append(1 if archived else 0)
+        if muted is not None:
+            where_clauses.append(MUTED_NOW if muted else NOT_MUTED_NOW)
+            params.append(_now_db())
+        if groups_only:
+            where_clauses.append("c.jid LIKE '%@g.us'")
+        if people_only:
+            where_clauses.append("c.jid NOT LIKE '%@g.us'")
 
         if query:
             where_clauses.append("(LOWER(c.name) LIKE LOWER(?) ESCAPE '\\' OR c.jid LIKE ? ESCAPE '\\')")
@@ -544,7 +660,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         cursor = conn.cursor()
 
         cursor.execute(f"""
-            SELECT {CHAT_COLUMNS}
+            SELECT {_chat_columns(cursor)}
             FROM chats c
             {LAST_MESSAGE_JOIN}
             WHERE c.jid = ? OR c.jid IN (SELECT chat_jid FROM messages WHERE sender IN (?, ?))
@@ -599,9 +715,9 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         cursor = conn.cursor()
 
         if include_last_message:
-            query = f"SELECT {CHAT_COLUMNS} FROM chats c {LAST_MESSAGE_JOIN} WHERE c.jid = ?"
+            query = f"SELECT {_chat_columns(cursor)} FROM chats c {LAST_MESSAGE_JOIN} WHERE c.jid = ?"
         else:
-            query = "SELECT c.jid, c.name, c.last_message_time, NULL, NULL, NULL FROM chats c WHERE c.jid = ?"
+            query = f"SELECT {_chat_columns(cursor, last_message=False)} FROM chats c WHERE c.jid = ?"
 
         cursor.execute(query, (chat_jid,))
         chat_data = cursor.fetchone()
@@ -623,7 +739,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         cursor = conn.cursor()
 
         cursor.execute(f"""
-            SELECT {CHAT_COLUMNS}
+            SELECT {_chat_columns(cursor)}
             FROM chats c
             {LAST_MESSAGE_JOIN}
             WHERE c.jid LIKE ? ESCAPE '\\' AND c.jid NOT LIKE '%@g.us'
@@ -767,3 +883,133 @@ def download_media(message_id: str, chat_jid: str) -> str:
         raise RuntimeError(f"HTTP {response.status_code}: {reason}")
     except requests.RequestException as e:
         raise RuntimeError(f"Could not reach the WhatsApp bridge: {e}")
+
+
+# Repeats the bridge's partial index condition (attentionWhere) word for word
+ATTENTION_WHERE = "mentions_me = 1 OR non_jid_mentions > 0 OR quotes_me = 1"
+
+
+def list_mentions(after: Optional[str] = None, include_replies: bool = True, limit: int = 20, page: int = 0) -> str:
+    """Messages that tag you (by name or with a tag for everyone) or reply to you, newest first."""
+    limit, page = _clamp(limit, page)
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        if not _has_column(cursor, "messages", "mentions_me"):
+            return "This bridge does not save tags and replies yet: update and restart it."
+        cursor.execute("SELECT value FROM meta WHERE key = 'attention_since'")
+        since = cursor.fetchone()
+        where = f"({ATTENTION_WHERE})" if include_replies else "(m.mentions_me = 1 OR m.non_jid_mentions > 0)"
+        params: list = []
+        if after:
+            where += " AND m.timestamp > ?"
+            params.append(_db_time(after, 'after'))
+        cursor.execute(f"""
+            SELECT {_message_columns(cursor)} FROM messages m JOIN chats c ON m.chat_jid = c.jid
+            WHERE m.is_from_me = 0 AND {where}
+            ORDER BY m.timestamp DESC, m.rowid DESC LIMIT ? OFFSET ?
+        """, (*params, limit, page * limit))
+        messages = [_message(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
+    note = ""
+    if since:
+        note = f"(Tags and replies are known for messages saved since {_local_time(since[0]):%Y-%m-%d %H:%M}.)\n"
+    return note + format_messages_list(messages, show_chat_info=True)
+
+
+def _person_chats(cursor, chat_jid: str) -> List[str]:
+    """A chat, plus the person's other chat: their phone number and private ID can be two chats."""
+    jids = {chat_jid}
+    if not chat_jid.endswith("@g.us") and _has_contacts(cursor):
+        cursor.execute("""
+            SELECT b.jid FROM contacts a JOIN contacts b ON b.phone = a.phone
+            WHERE a.jid = ? AND a.phone != ''""", (chat_jid,))
+        jids.update(row[0] for row in cursor.fetchall())
+    return sorted(jids)
+
+
+def reply_status(chat_jid: str, since: Optional[str] = None) -> Tuple[List[Message], Optional[Message]]:
+    """Messages they sent after your last message in the chat (or after `since`,
+    a UTC database time, if you have not written), and your last message."""
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        chats = _person_chats(cursor, chat_jid)
+        marks = ",".join("?" * len(chats))
+        columns = _message_columns(cursor)
+        cursor.execute(f"""
+            SELECT {columns} FROM messages m JOIN chats c ON m.chat_jid = c.jid
+            WHERE m.chat_jid IN ({marks}) AND m.is_from_me = 1
+            ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1""", chats)
+        row = cursor.fetchone()
+        mine = _message(row) if row else None
+        start = row[0] if row else since
+        if start is None:
+            return [], None
+        cursor.execute(f"""
+            SELECT {columns} FROM messages m JOIN chats c ON m.chat_jid = c.jid
+            WHERE m.chat_jid IN ({marks}) AND m.is_from_me = 0 AND m.timestamp > ?
+            ORDER BY m.timestamp, m.rowid LIMIT 20""", (*chats, start))
+        return [_message(r) for r in cursor.fetchall()], mine
+    finally:
+        conn.close()
+
+
+def describe_wait(chat_jid: str, replies: List[Message], mine: Optional[Message], waited: float) -> str:
+    if replies:
+        return "They answered:\n" + format_messages_list(replies, show_chat_info=True)
+    out = f"No answer yet in {chat_jid} after waiting {int(waited)} seconds. Call wait_for_reply again to keep waiting.\n"
+    if mine:
+        out += "Your last message: " + format_message(mine, show_chat_info=False)
+        if not (mine.read_at or mine.delivered_at):
+            out += "No delivery or read receipt yet (they may have read receipts turned off).\n"
+    return out
+
+
+def person_chats(chat_jid: str) -> List[str]:
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        return _person_chats(conn.cursor(), chat_jid)
+    finally:
+        conn.close()
+
+
+def watch_presence(jids: List[str], seconds: Optional[int] = None) -> Tuple[Optional[dict], Optional[str]]:
+    """Start or extend a typing watch (seconds given) or read its status. Returns (status, refusal)."""
+    url = f"{WHATSAPP_API_BASE_URL}/watch"
+    try:
+        if seconds is None:
+            r = requests.get(url, params=[("jid", j) for j in jids], headers=_bridge_headers(), timeout=10)
+        else:
+            r = requests.post(url, json={"jids": jids, "seconds": seconds}, headers=_bridge_headers(), timeout=30)
+    except requests.RequestException as e:
+        return None, f"Could not reach the WhatsApp bridge: {e}"
+    if r.status_code != 200:
+        return None, r.text.strip()
+    return r.json(), None
+
+
+def describe_presence(last_typing: Optional[dict], online: Optional[dict]) -> str:
+    out = ""
+    if last_typing:
+        out += f"They were {last_typing['state']} at {_local_time(last_typing['at']):%H:%M:%S}.\n"
+    if online:
+        if online.get("online"):
+            out += "They are online.\n"
+        elif online.get("last_seen") and not online["last_seen"].startswith("0001"):
+            out += f"Last seen {_local_time(online['last_seen']):%Y-%m-%d %H:%M}.\n"
+    return out
+
+
+TRANSCRIBABLE = ("audio", "video")
+
+
+def media_type_of(message_id: str, chat_jid: str) -> Optional[str]:
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        row = conn.execute("SELECT media_type FROM messages WHERE id = ? AND chat_jid = ?",
+                           (message_id, chat_jid)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
