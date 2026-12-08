@@ -416,6 +416,9 @@ func storeEvent(client *whatsmeow.Client, messageStore *MessageStore, evt *event
 	if change.Kind == changeNone {
 		return false
 	}
+	if change.Kind == changeStore {
+		noteAttention(&change.Row, evt.Message, myIDs(client))
+	}
 	chatJID := change.Row.ChatJID
 	if change.Kind == changeStore {
 		// The chat row comes first: messages point to it
@@ -871,6 +874,10 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// The one-time read of chat settings must produce events, or the mute,
+	// archive and pin of existing chats would never be saved
+	client.EmitAppStateEventsOnFullSync = true
+
 	// Names are copied from what whatsmeow knows, a moment after it learns more
 	names := &contactSyncer{client: client, store: messageStore, logger: logger}
 
@@ -892,6 +899,10 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			names.Kick()
+			go syncChatStateOnce(client, messageStore, logger)
+
+		case *events.Mute, *events.Archive, *events.Pin, *events.AppStateSyncComplete, *events.Receipt:
+			handleAttentionEvent(client, messageStore, v, logger)
 
 		case *events.LoggedOut:
 			// Stop rather than answer from a stale database; the MCP server

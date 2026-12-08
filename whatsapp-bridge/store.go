@@ -212,6 +212,38 @@ func migrate(db *sql.DB, path string) error {
 			return fmt.Errorf("step 3 (contacts): %v", err)
 		}
 	}
+
+	if version < 4 {
+		// What needs your attention (see attention.go). Rows saved before this
+		// have no tag, reply or receipt data: meta.attention_since says from when.
+		err := inTx(db, func(tx *sql.Tx) error {
+			for _, stmt := range []string{
+				"ALTER TABLE messages ADD COLUMN mentions_me BOOLEAN NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN non_jid_mentions INTEGER NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN quoted_id TEXT",
+				"ALTER TABLE messages ADD COLUMN quotes_me BOOLEAN NOT NULL DEFAULT 0",
+				"ALTER TABLE messages ADD COLUMN delivered_at TIMESTAMP",
+				"ALTER TABLE messages ADD COLUMN read_at TIMESTAMP",
+				"ALTER TABLE messages ADD COLUMN played_at TIMESTAMP",
+				// NULL until WhatsApp says; muted_until is '', 'forever' or a UTC time
+				"ALTER TABLE chats ADD COLUMN muted_until TEXT",
+				"ALTER TABLE chats ADD COLUMN archived BOOLEAN",
+				"ALTER TABLE chats ADD COLUMN pinned BOOLEAN",
+				"CREATE INDEX IF NOT EXISTS idx_messages_attention ON messages(timestamp) WHERE " + attentionWhere,
+				"CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
+				"INSERT OR IGNORE INTO meta VALUES ('attention_since', '" + dbTime(time.Now()) + "')",
+				"PRAGMA user_version = 4",
+			} {
+				if _, err := tx.Exec(stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("step 4 (tags, receipts, chat state): %v", err)
+		}
+	}
 	return nil
 }
 
@@ -250,6 +282,11 @@ type msgRow struct {
 	MediaType, Filename, URL     string
 	MediaKey, SHA256, EncSHA256  []byte
 	Length                       uint64
+
+	// Filled by noteAttention: does it tag you, tag without names, or reply to you
+	MentionsMe, QuotesMe bool
+	NonJIDMentions       uint32
+	QuotedID             string
 }
 
 // What an incoming event does to the database
@@ -337,10 +374,16 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 		// delete, and take new text only from the message's own author.
 		res, err = store.db.Exec(`
 			INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type,
-				filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_edited)
+				filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_edited,
+				mentions_me, non_jid_mentions, quoted_id, quotes_me)
 			VALUES (:id, :chat, :sender, :content, :time, :from_me, :media_type,
-				:filename, :url, :media_key, :sha, :enc_sha, :length, :edited)
+				:filename, :url, :media_key, :sha, :enc_sha, :length, :edited,
+				:mentions_me, :non_jid, :quoted_id, :quotes_me)
 			ON CONFLICT(id, chat_jid) DO UPDATE SET
+				mentions_me = max(messages.mentions_me, excluded.mentions_me),
+				non_jid_mentions = max(messages.non_jid_mentions, excluded.non_jid_mentions),
+				quoted_id = COALESCE(NULLIF(messages.quoted_id, ''), excluded.quoted_id),
+				quotes_me = max(messages.quotes_me, excluded.quotes_me),
 				content = CASE WHEN messages.is_deleted = 0 AND `+sameAuthor+`
 					THEN excluded.content ELSE messages.content END,
 				is_edited = CASE WHEN messages.is_deleted = 0 AND `+sameAuthor+` AND excluded.is_edited = 1
@@ -364,7 +407,9 @@ func (store *MessageStore) Apply(c msgChange) (bool, error) {
 				sql.Named("time", dbTime(r.Time)), sql.Named("media_type", r.MediaType),
 				sql.Named("filename", r.Filename), sql.Named("url", r.URL), sql.Named("media_key", r.MediaKey),
 				sql.Named("sha", r.SHA256), sql.Named("enc_sha", r.EncSHA256), sql.Named("length", r.Length),
-				sql.Named("edited", r.Edited),
+				sql.Named("edited", r.Edited), sql.Named("mentions_me", r.MentionsMe),
+				sql.Named("non_jid", r.NonJIDMentions), sql.Named("quoted_id", r.QuotedID),
+				sql.Named("quotes_me", r.QuotesMe),
 			)...,
 		)
 	case changeEdit:

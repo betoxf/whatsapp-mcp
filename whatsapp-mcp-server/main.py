@@ -13,8 +13,15 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    list_mentions as whatsapp_list_mentions,
+    reply_status as whatsapp_reply_status,
+    describe_wait as whatsapp_describe_wait,
+    _now_db,
 )
+import asyncio
+import time
+from bridge import ensure_bridge
 
 # Initialize FastMCP server
 mcp = FastMCP("whatsapp")
@@ -79,9 +86,14 @@ def list_chats(
     limit: int = 20,
     page: int = 0,
     include_last_message: bool = True,
-    sort_by: str = "last_active"
+    sort_by: str = "last_active",
+    archived: Optional[bool] = None,
+    muted: Optional[bool] = None,
+    groups_only: bool = False,
+    people_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Get WhatsApp chats matching specified criteria.
+    """Get WhatsApp chats matching specified criteria. Each chat says whether it is
+    muted (and until when), archived or pinned; null means not known yet.
     
     Args:
         query: Optional search term to filter chats by name or JID
@@ -89,13 +101,21 @@ def list_chats(
         page: Page number for pagination (default 0)
         include_last_message: Whether to include the last message in each chat (default True)
         sort_by: Field to sort results by, either "last_active" or "name" (default "last_active")
+        archived: Optional: true for only archived chats, false for only chats not archived
+        muted: Optional: true for only muted (silenced) chats, false for only chats not muted
+        groups_only: Only groups
+        people_only: Only chats with one person
     """
     chats = whatsapp_list_chats(
         query=query,
         limit=limit,
         page=page,
         include_last_message=include_last_message,
-        sort_by=sort_by
+        sort_by=sort_by,
+        archived=archived,
+        muted=muted,
+        groups_only=groups_only,
+        people_only=people_only,
     )
     return chats
 
@@ -262,6 +282,46 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
         "message": "Media downloaded successfully",
         "file_path": file_path
     }
+
+@mcp.tool()
+@needs_bridge
+def list_mentions(after: Optional[str] = None, include_replies: bool = True, limit: int = 20, page: int = 0) -> str:
+    """Messages that tag you in a group (by name, or a tag without names, which is likely a tag
+    for everyone) or reply to one of your messages, newest first. Only messages saved since the
+    bridge started tracking this are known; the answer says since when.
+
+    Args:
+        after: Optional ISO-8601 time to only return messages after it (no time zone means this computer's local time)
+        include_replies: Also include replies to your messages (default True)
+        limit: Maximum number of messages to return (default 20)
+        page: Page number for pagination (default 0)
+    """
+    return whatsapp_list_mentions(after=after, include_replies=include_replies, limit=limit, page=page)
+
+
+MAX_WAIT_SECONDS = 600
+
+
+@mcp.tool()
+async def wait_for_reply(chat_jid: str, timeout_seconds: int = 120) -> str:
+    """Wait until someone answers in a chat: returns the messages they sent after your last
+    message there, as soon as there are any (at once if they already answered). If nobody
+    answers in time, says so, with whether your last message was delivered or read; call it
+    again to keep waiting. This waits within this conversation; it does not run in the background.
+
+    Args:
+        chat_jid: The chat to watch (a person's chat or a group)
+        timeout_seconds: How long to wait, at most 600 (default 120)
+    """
+    ensure_bridge()
+    timeout = max(0, min(int(timeout_seconds), MAX_WAIT_SECONDS))
+    started, since = time.monotonic(), _now_db()
+    while True:
+        replies, mine = whatsapp_reply_status(chat_jid, since)
+        waited = time.monotonic() - started
+        if replies or waited >= timeout:
+            return whatsapp_describe_wait(chat_jid, replies, mine, waited)
+        await asyncio.sleep(2)
 
 if __name__ == "__main__":
     # Start the bridge on demand; it stops when this server exits
