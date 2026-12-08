@@ -415,15 +415,32 @@ func (l *lookups) Blocklist() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return blockedNumbers(items), nil
+}
+
+// blockedNumbers gives one entry per person: WhatsApp can list the same
+// person twice, by phone number and by private ID.
+func blockedNumbers(items []types.BlocklistItem) []string {
 	out := make([]string, 0, len(items))
+	seen := map[string]bool{}
 	for _, item := range items {
-		if !item.PN.IsEmpty() {
-			out = append(out, item.PN.User)
-		} else if !item.LID.IsEmpty() {
-			out = append(out, item.LID.User)
+		id := item.PN
+		if id.IsEmpty() {
+			id = item.LID
+		}
+		if id.IsEmpty() {
+			continue
+		}
+		known := seen[id.User] || (!item.LID.IsEmpty() && seen[item.LID.User])
+		seen[id.User] = true
+		if !item.LID.IsEmpty() {
+			seen[item.LID.User] = true
+		}
+		if !known {
+			out = append(out, id.User)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func newLookups(client *whatsmeow.Client) *lookups {
