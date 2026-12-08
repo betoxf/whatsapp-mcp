@@ -490,6 +490,7 @@ def send_poll(
 
 
 @mcp.tool()
+@needs_bridge
 def get_poll_results(message_id: str, chat_jid: str) -> str:
     """How a poll is going: each option with how many picked it and who. Works for polls you
     sent and polls others sent, as long as the bridge saw the poll (votes arrive live; use

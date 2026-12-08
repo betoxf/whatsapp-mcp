@@ -62,13 +62,13 @@ func pollLabels(question string, options, images []string) ([]string, error) {
 		if label == "" {
 			return nil, fmt.Errorf("option %d is empty", i+1)
 		}
-		if numbered {
-			label = fmt.Sprintf("%d. %s", i+1, label)
-		}
 		if seen[strings.ToLower(label)] {
 			return nil, fmt.Errorf("two options are the same: %q", label)
 		}
 		seen[strings.ToLower(label)] = true
+		if numbered {
+			label = fmt.Sprintf("%d. %s", i+1, label)
+		}
 		labels[i] = label
 	}
 	return labels, nil

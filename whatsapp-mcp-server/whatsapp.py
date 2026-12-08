@@ -1201,6 +1201,8 @@ def send_poll(recipient: str, question: str, options: List[str], allow_multiple:
         r = requests.post(f"{WHATSAPP_API_BASE_URL}/poll", json=payload, headers=_bridge_headers(), timeout=600)
     except requests.RequestException as e:
         return {"success": False, "message": f"Could not reach the WhatsApp bridge: {e}"}
+    if r.status_code == 404:
+        return {"success": False, "message": "This bridge cannot send polls yet: update and restart it."}
     try:
         return r.json()
     except ValueError:

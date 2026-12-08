@@ -20,13 +20,14 @@ func TestPollLabels(t *testing.T) {
 		options []string
 		images  []string
 	}{
-		"no question":       {" ", []string{"a", "b"}, nil},
-		"one option":        {"q", []string{"a"}, nil},
-		"too many":          {"q", strings.Split("a b c d e f g h i j k l m", " "), nil},
-		"empty option":      {"q", []string{"a", " "}, nil},
-		"same option":       {"q", []string{"Yes", "yes"}, nil},
-		"pictures mismatch": {"q", []string{"a", "b"}, []string{"/x.jpg"}},
-		"not a picture":     {"q", []string{"a", "b"}, []string{"/x.pdf", ""}},
+		"no question":        {" ", []string{"a", "b"}, nil},
+		"one option":         {"q", []string{"a"}, nil},
+		"too many":           {"q", strings.Split("a b c d e f g h i j k l m", " "), nil},
+		"empty option":       {"q", []string{"a", " "}, nil},
+		"same option":        {"q", []string{"Yes", "yes"}, nil},
+		"same with pictures": {"q", []string{"Yes", "yes "}, []string{"/a.jpg", "/b.jpg"}},
+		"pictures mismatch":  {"q", []string{"a", "b"}, []string{"/x.jpg"}},
+		"not a picture":      {"q", []string{"a", "b"}, []string{"/x.pdf", ""}},
 	} {
 		if _, err := pollLabels(c.q, c.options, c.images); err == nil {
 			t.Errorf("%s: expected an error", name)
