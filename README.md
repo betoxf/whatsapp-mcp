@@ -35,7 +35,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.png">
-    <img src="assets/readme/hero-light.png" alt="Illustration: you ask your agent what Sam said about Friday's delivery. The agent searches your WhatsApp messages, quotes Sam asking to move it to Saturday at 9 AM, and asks your OK before sending the reply. Next to it, your phone with the bridge as a linked device, and a note that messages stay in a database on your computer." width="880">
+    <img src="assets/readme/hero-light.png" alt="Illustration: in the Claude app, with WhatsApp connected, you ask what Sam said about Friday's delivery. Claude searches your WhatsApp messages and quotes Sam asking to move it to Saturday at 9 AM, the same message shown in the WhatsApp chat on your phone. You ask Claude to tell him Saturday is fine, and Claude asks you to allow the send first. Your phone is linked as a device, and messages stay on your computer." width="880">
   </picture>
 </p>
 
