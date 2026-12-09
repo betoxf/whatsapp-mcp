@@ -12,7 +12,7 @@ trap 'rm -rf "$profile"' EXIT
 
 size() {
   case "$1" in
-    hero) echo "1100,560" ;;
+    hero) echo "1100,600" ;;
     how-it-works) echo "1100,470" ;;
     *) echo "unknown picture: $1" >&2; exit 1 ;;
   esac
