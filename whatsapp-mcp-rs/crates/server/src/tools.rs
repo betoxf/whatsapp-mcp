@@ -10,7 +10,7 @@ use rmcp::{
     model::*,
     schemars, tool, tool_handler, tool_router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use wa_client::{MediaKind, MediaRef, WaClient, convert::poll_labels};
 use wa_security::{check_recipient, convert_to_voice, open_send_file, safe_name};
@@ -202,7 +202,7 @@ pub struct Context {
     chat_jid: Option<String>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SendMessage {
     /// A phone number with country code but no + or other symbols, or a JID ("123456789@s.whatsapp.net", a group's "123456789@g.us")
     recipient: String,
@@ -210,7 +210,7 @@ pub struct SendMessage {
     message: String,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SendFile {
     /// A phone number with country code but no + or other symbols, or a JID
     recipient: String,
@@ -218,7 +218,7 @@ pub struct SendFile {
     media_path: String,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct MessageRef {
     /// The ID of the message
     message_id: String,
@@ -265,7 +265,7 @@ pub struct WaitForReply {
     watch_typing: bool,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SendPoll {
     /// A phone number with country code but no + or other symbols, or a JID
     recipient: String,
@@ -280,14 +280,13 @@ pub struct SendPoll {
     image_paths: Option<Vec<String>>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-#[allow(dead_code)] // the schema is what matters until the tool works
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct GroupJid {
     /// The group's JID (ends in @g.us)
     group_jid: String,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PersonJid {
     /// The person's JID or phone number
     jid: String,
@@ -328,9 +327,13 @@ struct GroupInfo {
     recent_changes: Vec<wa_store::GroupChange>,
 }
 
-/// Binds `$c` to the connected client, or answers why there is none
+/// Binds `$c` to the connected client; without one, the copy holding the
+/// connection does the call
 macro_rules! client {
-    ($self:ident, $guard:ident, $c:ident) => {
+    ($self:ident, $guard:ident, $c:ident, $tool:literal, $args:expr) => {
+        if $self.app.client.read().await.is_none() {
+            return $self.relay($tool, $args).await;
+        }
         let $guard = $self.app.client.read().await;
         let Some($c) = $guard.as_ref() else {
             return failed($self.app.client_error.read().await.clone());
@@ -342,11 +345,77 @@ macro_rules! client {
 pub struct Tools {
     app: Arc<App>,
     tool_router: ToolRouter<Self>,
+    /// Doing a call for another copy: never pass it on again
+    for_relay: bool,
 }
 
 impl Tools {
     pub fn new(app: Arc<App>) -> Self {
-        Self { app, tool_router: Self::tool_router() }
+        Self { app, tool_router: Self::tool_router(), for_relay: false }
+    }
+
+    /// The tools as the copy holding the connection runs them for the others
+    pub fn for_relay(app: Arc<App>) -> Self {
+        Self { for_relay: true, ..Self::new(app) }
+    }
+
+    /// Does, for another copy, a call that needs the connection
+    pub async fn relayed(&self, tool: &str, args: serde_json::Value) -> CallToolResult {
+        fn p<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<Parameters<T>, ErrorData> {
+            serde_json::from_value(v).map(Parameters).map_err(|e| ErrorData::invalid_params(e.to_string(), None))
+        }
+        let answer = match tool {
+            "send_message" => match p(args) { Ok(a) => self.send_message(a).await, Err(e) => Err(e) },
+            "send_file" => match p(args) { Ok(a) => self.send_file(a).await, Err(e) => Err(e) },
+            "send_audio_message" => match p(args) { Ok(a) => self.send_audio_message(a).await, Err(e) => Err(e) },
+            "send_poll" => match p(args) { Ok(a) => self.send_poll(a).await, Err(e) => Err(e) },
+            "download_media" => match p(args) { Ok(a) => self.download_media(a).await, Err(e) => Err(e) },
+            "get_group_info" => match p(args) { Ok(a) => self.get_group_info(a).await, Err(e) => Err(e) },
+            "get_contact_info" => match p(args) { Ok(a) => self.get_contact_info(a).await, Err(e) => Err(e) },
+            "list_blocked_contacts" => self.list_blocked_contacts().await,
+            _ => failed(format!("{tool} is not done for other sessions")),
+        };
+        answer.unwrap_or_else(|e| CallToolResult::error(vec![ContentBlock::text(e.message.to_string())]))
+    }
+
+    /// Passes the call to the copy holding the connection, or says why it cannot
+    async fn relay_call(&self, tool: &str, args: &impl Serialize) -> Result<CallToolResult, String> {
+        let why = self.app.client_error.read().await.clone();
+        if self.for_relay {
+            return Err(why);
+        }
+        let args = serde_json::to_value(args).map_err(|e| e.to_string())?;
+        match crate::relay::call(&self.app.paths.store_dir, tool, args).await {
+            Ok(answer) => Ok(answer),
+            Err(crate::relay::Error::NoHolder) => Err(why),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn relay(&self, tool: &str, args: &impl Serialize) -> Answer {
+        self.relay_call(tool, args).await.or_else(failed)
+    }
+
+    /// Downloads here, or through the copy holding the connection
+    async fn download_path(&self, a: &MessageRef) -> Result<String, String> {
+        if self.app.client.read().await.is_none() {
+            let answer = self.relay_call("download_media", a).await?;
+            let said: serde_json::Value = answer
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .and_then(|t| serde_json::from_str(&t.text).ok())
+                .unwrap_or_default();
+            return match said["file_path"].as_str() {
+                Some(path) if said["success"] == true => Ok(path.to_string()),
+                _ => Err(said["message"].as_str().unwrap_or("the download failed").to_string()),
+            };
+        }
+        let guard = self.app.client.read().await;
+        let Some(c) = guard.as_ref() else {
+            return Err(self.app.client_error.read().await.clone());
+        };
+        self.download(c, &a.message_id, &a.chat_jid).await
     }
 
     fn check_recipient(&self, to: &str) -> Result<(), String> {
@@ -481,7 +550,7 @@ impl Tools {
         if let Err(e) = self.check_recipient(&a.recipient) {
             return status(false, e);
         }
-        client!(self, guard, c);
+        client!(self, guard, c, "send_message", &a);
         {
             match c.send_text(&a.recipient, &a.message).await {
                 Ok(sent) => one(&json!({"success": true, "message": format!("Message sent to {}", a.recipient), "id": sent.id})),
@@ -499,7 +568,7 @@ impl Tools {
             Ok(b) => b,
             Err(e) => return status(false, e.to_string()),
         };
-        client!(self, guard, c);
+        client!(self, guard, c, "send_file", &a);
         {
             match c.send_media(&a.recipient, bytes, &file_name(&a.media_path), "", media_kind(&a.media_path)).await {
                 Ok(sent) => one(&json!({"success": true, "message": format!("Message sent to {}", a.recipient), "id": sent.id})),
@@ -517,6 +586,10 @@ impl Tools {
             Ok(b) => b,
             Err(e) => return status(false, e.to_string()),
         };
+        // Before converting: the copy holding the connection converts it again
+        if self.app.client.read().await.is_none() {
+            return self.relay("send_audio_message", &a).await;
+        }
         if media_kind(&a.media_path) != MediaKind::VoiceNote {
             let paths = self.app.paths.clone();
             bytes = match tokio::task::spawn_blocking(move || convert_to_voice(&paths, &bytes)).await {
@@ -525,7 +598,7 @@ impl Tools {
                 Err(e) => return status(false, e.to_string()),
             };
         }
-        client!(self, guard, c);
+        client!(self, guard, c, "send_audio_message", &a);
         {
             match c.send_media(&a.recipient, bytes, "voice.ogg", "", MediaKind::VoiceNote).await {
                 Ok(sent) => one(&json!({"success": true, "message": format!("Message sent to {}", a.recipient), "id": sent.id})),
@@ -536,7 +609,7 @@ impl Tools {
 
     #[tool(description = "Download the photo, video, voice note, audio, sticker or document of a message and get the local file path.")]
     async fn download_media(&self, Parameters(a): Parameters<MessageRef>) -> Answer {
-        client!(self, guard, c);
+        client!(self, guard, c, "download_media", &a);
         {
             match self.download(c, &a.message_id, &a.chat_jid).await {
                 Ok(path) => one(&json!({"success": true, "message": "Media downloaded successfully", "file_path": path})),
@@ -617,9 +690,9 @@ impl Tools {
             let has = if kind.is_empty() { "nothing" } else { kind.as_str() };
             return text(format!("Message {} has no voice note, audio or video (it has: {has}).", a.message_id));
         }
-        client!(self, guard, c);
         {
-            let path = match self.download(c, &a.message_id, &a.chat_jid).await {
+            // The command runs here, with this session's settings
+            let path = match self.download_path(&a).await {
                 Ok(p) => p,
                 Err(e) => return text(format!("Could not download it: {e}")),
             };
@@ -652,6 +725,9 @@ impl Tools {
 
     #[tool(description = "A group's members (with names and who is admin), description, settings and recent changes (who joined, left, was made admin, renamed it). Asks WhatsApp, at most every 10 minutes per group.")]
     async fn get_group_info(&self, Parameters(a): Parameters<GroupJid>) -> Answer {
+        if self.app.client.read().await.is_none() {
+            return self.relay_call("get_group_info", &a).await.or_else(|e| one(&json!({"error": e})));
+        }
         let guard = self.app.client.read().await;
         let Some(c) = guard.as_ref() else {
             return one(&json!({"error": self.app.client_error.read().await.clone()}));
@@ -670,6 +746,9 @@ impl Tools {
 
     #[tool(description = "A person's WhatsApp \"about\" text, profile picture link, business name and whether you blocked them. Asks WhatsApp, at most every 10 minutes per person.")]
     async fn get_contact_info(&self, Parameters(a): Parameters<PersonJid>) -> Answer {
+        if self.app.client.read().await.is_none() {
+            return self.relay_call("get_contact_info", &a).await.or_else(|e| one(&json!({"error": e})));
+        }
         let guard = self.app.client.read().await;
         let Some(c) = guard.as_ref() else {
             return one(&json!({"error": self.app.client_error.read().await.clone()}));
@@ -686,6 +765,9 @@ impl Tools {
 
     #[tool(description = "The people you have blocked on WhatsApp.")]
     async fn list_blocked_contacts(&self) -> Answer {
+        if self.app.client.read().await.is_none() {
+            return self.relay_call("list_blocked_contacts", &json!({})).await.or_else(|e| items(&[json!({"error": e})]));
+        }
         let guard = self.app.client.read().await;
         let Some(c) = guard.as_ref() else {
             return items(&[json!({"error": self.app.client_error.read().await.clone()})]);
@@ -737,7 +819,7 @@ impl Tools {
                 Err(e) => return status(false, format!("picture {}: {e}", i + 1)),
             }
         }
-        client!(self, guard, c);
+        client!(self, guard, c, "send_poll", &a);
         {
             let mut image_ids = Vec::new();
             for (i, path, bytes) in pictures {

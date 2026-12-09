@@ -25,3 +25,8 @@ tracing-subscriber.workspace = true
 log.workspace = true
 shlex = "2.0.1"
 qrcode = "0.15.0"
+sha2 = "0.11"
+getrandom = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
