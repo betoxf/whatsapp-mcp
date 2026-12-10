@@ -18,7 +18,10 @@ whatsapp-mcp                       # run as the MCP server
   database, such as the Go bridge's (never run both programs on it at once).
 - Each MCP client session starts its own copy, but a login connects only once:
   the first copy holds `store/connection.lock` and connects; the others read
-  and can't send, and one takes over when the holder ends.
+  the database and pass sends, downloads and lookups to it (over a loopback
+  port and a secret in `store/relay.json` only you can read), and one takes
+  over when the holder ends. Watching typing in `wait_for_reply` works only in
+  the session holding the connection.
 - `WHATSAPP_READ_DB=path/to/messages.db` makes the tools read another database
   (read-only), for comparing with the Python server.
 - The same settings as today: `WHATSAPP_READ_ONLY`, `WHATSAPP_ALLOWED_RECIPIENTS`,
