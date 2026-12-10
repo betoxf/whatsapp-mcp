@@ -126,6 +126,9 @@ pub struct App {
     pub relay: std::sync::Mutex<Option<relay::Listening>>,
 }
 
+/// What a copy says before it knows whether it holds the connection
+pub const STILL_CONNECTING: &str = "WhatsApp is still connecting; try again in a moment.";
+
 /// How often a copy waiting for the connection checks whether it is free
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a copy that could not connect waits before trying again
@@ -209,7 +212,7 @@ async fn serve(store_dir: PathBuf) -> Result<()> {
         store: store.clone(),
         reads,
         client: RwLock::new(None),
-        client_error: RwLock::new("WhatsApp is still connecting; try again in a moment.".into()),
+        client_error: RwLock::new(STILL_CONNECTING.into()),
         paths: Paths { store_dir: store_dir.clone(), outbox_dir },
         policy: Policy::from_env(),
         relay: std::sync::Mutex::new(None),

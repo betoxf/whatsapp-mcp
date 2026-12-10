@@ -385,7 +385,13 @@ impl Tools {
             return Err(why);
         }
         let args = serde_json::to_value(args).map_err(|e| e.to_string())?;
-        let result = crate::relay::call_waiting(&self.app.paths.store_dir, tool, args).await;
+        // Wait for a holder only while the connection may be changing hands;
+        // a copy that could not connect itself says why at once
+        let result = if why == crate::relay::NO_HOLDER || why == crate::STILL_CONNECTING {
+            crate::relay::call_waiting(&self.app.paths.store_dir, tool, args).await
+        } else {
+            crate::relay::call(&self.app.paths.store_dir, tool, args).await
+        };
         if let Err(e) = &result {
             tracing::warn!(pid = std::process::id(), "relay: {tool} failed: {e}");
         }
