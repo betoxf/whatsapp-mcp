@@ -385,9 +385,16 @@ impl Tools {
             return Err(why);
         }
         let args = serde_json::to_value(args).map_err(|e| e.to_string())?;
-        match crate::relay::call(&self.app.paths.store_dir, tool, args).await {
+        let result = crate::relay::call_waiting(&self.app.paths.store_dir, tool, args).await;
+        if let Err(e) = &result {
+            tracing::warn!(pid = std::process::id(), "relay: {tool} failed: {e}");
+        }
+        match result {
             Ok(answer) => Ok(answer),
-            Err(crate::relay::Error::NoHolder) => Err(why),
+            Err(crate::relay::Error::NoHolder) => {
+                // A copy that cannot connect says why; one waiting says no holder answered
+                Err(if why == crate::relay::NO_HOLDER || why.is_empty() { crate::relay::NO_HOLDER.into() } else { why })
+            }
             Err(e) => Err(e.to_string()),
         }
     }

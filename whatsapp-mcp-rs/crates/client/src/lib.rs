@@ -268,6 +268,9 @@ impl EventHandler for Forwarder {
     }
 }
 
+/// How long a call waits for the connection to come back
+const READY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct WaClient {
     shared: Arc<Shared>,
     handle: Option<BotHandle>,
@@ -328,20 +331,29 @@ impl WaClient {
         ids
     }
 
-    fn ready(&self) -> Result<()> {
-        if self.is_logged_out() {
-            bail!("WhatsApp logged this device out; link it again");
+    /// Waits a little for the connection: WhatsApp drops it now and then and
+    /// the library reconnects within seconds, and a call made meanwhile should
+    /// not fail for that
+    async fn ready(&self) -> Result<()> {
+        let until = std::time::Instant::now() + READY_WAIT;
+        loop {
+            if self.is_logged_out() {
+                bail!("WhatsApp logged this device out; link it again");
+            }
+            if self.is_connected() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= until {
+                bail!("not connected to WhatsApp (waited {} s for it to reconnect)", READY_WAIT.as_secs());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        if !self.is_connected() {
-            bail!("not connected to WhatsApp");
-        }
-        Ok(())
     }
 
     /// A group's members, admins, description and settings, as the Go
     /// bridge's `/api/group` answered (asked at most every 10 minutes)
     pub async fn group_info(&self, group_jid: &str) -> Result<GroupDetails> {
-        self.ready()?;
+        self.ready().await?;
         let jid: Jid = group_jid.parse().map_err(|_| anyhow!("invalid group JID"))?;
         if !jid.is_group() {
             bail!("not a group JID (it ends in @g.us)");
@@ -352,7 +364,7 @@ impl WaClient {
     /// A person's about text, picture link, business name and whether you
     /// blocked them, as the Go bridge's `/api/person` answered
     pub async fn person_info(&self, jid: &str) -> Result<PersonDetails> {
-        self.ready()?;
+        self.ready().await?;
         let jid: Jid = jid.parse().map_err(|_| anyhow!("invalid JID"))?;
         if jid.user.is_empty() || jid.is_group() {
             bail!("give a person's JID or phone number");
@@ -362,14 +374,14 @@ impl WaClient {
 
     /// The people you blocked: one phone number (or private ID) each
     pub async fn blocked_numbers(&self) -> Result<Vec<String>> {
-        self.ready()?;
+        self.ready().await?;
         lookups::blocked_numbers(&self.shared).await
     }
 
     /// Starts or extends a typing watch on 1 to 4 chats for `seconds`. This
     /// marks you online; the caller checks that the settings allow it.
     pub async fn watch_presence(&self, jids: &[String], seconds: u64) -> Result<()> {
-        self.ready()?;
+        self.ready().await?;
         let parsed = parse_watch_jids(jids)?;
         presence::watch(&self.shared, &parsed, Duration::from_secs(seconds)).await
     }
@@ -380,7 +392,7 @@ impl WaClient {
     }
 
     pub async fn send_text(&self, to: &str, text: &str) -> Result<Sent> {
-        self.ready()?;
+        self.ready().await?;
         let jid = parse_recipient(to)?;
         let message = wa::Message::text(text);
         let result = self.shared.client.send_message(jid, message).await.map_err(|e| anyhow!("send failed: {e}"))?;
@@ -395,7 +407,7 @@ impl WaClient {
         caption: &str,
         kind: MediaKind,
     ) -> Result<Sent> {
-        self.ready()?;
+        self.ready().await?;
         let jid = parse_recipient(to)?;
         let mime = mime_for(file_name, kind);
         let caption = (!caption.is_empty()).then(|| caption.to_string());
@@ -450,7 +462,7 @@ impl WaClient {
     /// with `convert::poll_labels` when pictures go before the poll).
     pub async fn send_poll(&self, to: &str, question: &str, options: &[String], multiple: bool) -> Result<Sent> {
         let labels = convert::poll_labels(question, options, false)?;
-        self.ready()?;
+        self.ready().await?;
         let jid = parse_recipient(to)?;
         let created = self
             .shared

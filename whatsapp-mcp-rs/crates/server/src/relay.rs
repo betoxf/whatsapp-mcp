@@ -28,6 +28,14 @@ const MAX_LINE: u64 = 1 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Long enough for a big download or a poll with twelve pictures
 const CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long a call waits for a copy to hold the connection: when the session
+/// holding it ends, another copy takes over within a few seconds
+const HOLDER_WAIT: Duration = Duration::from_secs(30);
+
+/// What a copy without the connection says when no copy answered in time
+pub const NO_HOLDER: &str = "No whatsapp-mcp holding the WhatsApp connection answered within 30 seconds. \
+    If you just updated whatsapp-mcp, restart your Claude sessions so they all run the same version; \
+    store/whatsapp-mcp.log says why the connection is down.";
 
 /// Does a relayed tool call: (tool name, arguments) to the tool's answer
 pub type Handler =
@@ -167,6 +175,25 @@ async fn answer(socket: TcpStream, secret: &str, handler: Handler) -> std::io::R
     writer.write_all(out.as_bytes()).await
 }
 
+/// Asks the copy holding the connection to do this tool call, waiting for one
+/// while the connection changes hands. Only a call that was never sent is
+/// tried again, so nothing is sent twice.
+pub async fn call_waiting(store_dir: &Path, tool: &str, arguments: Value) -> Result<CallToolResult, Error> {
+    call_waiting_for(store_dir, tool, arguments, HOLDER_WAIT).await
+}
+
+async fn call_waiting_for(store_dir: &Path, tool: &str, arguments: Value, wait: Duration) -> Result<CallToolResult, Error> {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match call(store_dir, tool, arguments.clone()).await {
+            Err(Error::NoHolder) if tokio::time::Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Asks the copy holding the connection to do this tool call
 pub async fn call(store_dir: &Path, tool: &str, arguments: Value) -> Result<CallToolResult, Error> {
     let Ok(bytes) = std::fs::read(store_dir.join(FILE)) else {
@@ -222,6 +249,30 @@ mod tests {
         let r = call(dir.path(), "send_message", serde_json::json!({"recipient": "1"})).await.unwrap();
         assert_eq!(text_of(&r), r#"send_message {"recipient":"1"}"#);
         assert_ne!(r.is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_call_waits_for_a_new_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let holder = serve(&path, echo()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(holder);
+        });
+        let r = call_waiting_for(dir.path(), "send_message", Value::Null, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(text_of(&r), "send_message null");
+        late.abort();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_holder_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let r = call_waiting_for(dir.path(), "send_message", Value::Null, Duration::from_secs(1)).await;
+        assert_eq!(r.unwrap_err(), Error::NoHolder);
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[tokio::test]

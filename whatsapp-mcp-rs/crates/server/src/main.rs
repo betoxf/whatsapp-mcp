@@ -126,6 +126,75 @@ pub struct App {
     pub relay: std::sync::Mutex<Option<relay::Listening>>,
 }
 
+/// How often a copy waiting for the connection checks whether it is free
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a copy that could not connect waits before trying again
+const CONNECT_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for the lock, connects and offers the relay. A copy that cannot
+/// connect lets the lock go, so it never blocks the others, and tries again.
+async fn hold_connection(app: Arc<App>, store_dir: PathBuf, tx: mpsc::Sender<wa_types::StoreEvent>) {
+    let lock_path = store_dir.join("connection.lock");
+    let mut last_failure = String::new();
+    loop {
+        let lock = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) => {
+                *app.client_error.write().await = format!("could not open {}: {e}", lock_path.display());
+                return;
+            }
+        };
+        let mut waiting = false;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !waiting {
+                        tracing::info!(pid = std::process::id(), "another copy holds the WhatsApp connection; waiting for it");
+                        *app.client_error.write().await = relay::NO_HOLDER.into();
+                        waiting = true;
+                    }
+                    tokio::time::sleep(LOCK_POLL).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    *app.client_error.write().await = format!("could not lock {}: {e}", lock_path.display());
+                    return;
+                }
+            }
+        }
+        let cfg = ClientConfig { store_dir: store_dir.clone() };
+        match WaClient::connect(&cfg, tx.clone()).await {
+            Ok(client) => {
+                // Held for as long as this copy runs
+                std::mem::forget(lock);
+                *app.client.write().await = Some(client);
+                tracing::info!(pid = std::process::id(), "connected to WhatsApp");
+                let tools = tools::Tools::for_relay(app.clone());
+                let handler: relay::Handler = Arc::new(move |tool, args| {
+                    let tools = tools.clone();
+                    Box::pin(async move { tools.relayed(&tool, args).await })
+                });
+                match relay::serve(&store_dir, handler).await {
+                    Ok(listening) => *app.relay.lock().unwrap() = Some(listening),
+                    Err(e) => tracing::warn!("other sessions cannot send through this one: {e}"),
+                }
+                return;
+            }
+            Err(e) => {
+                let why = format!("{e}. Run `whatsapp-mcp link` in a terminal, then restart the MCP server.");
+                if why != last_failure {
+                    tracing::warn!(pid = std::process::id(), "not connected: {e}");
+                    last_failure = why.clone();
+                }
+                *app.client_error.write().await = why;
+                // Let another copy (or a later try here) have it
+                drop(lock);
+                tokio::time::sleep(CONNECT_RETRY).await;
+            }
+        }
+    }
+}
+
 async fn serve(store_dir: PathBuf) -> Result<()> {
     // WHATSAPP_MESSAGES_DB keeps the history in another messages.db (the Go
     // bridge's, say); never run both programs on one database at once
@@ -163,60 +232,7 @@ async fn serve(store_dir: PathBuf) -> Result<()> {
     // others read the database, pass the calls that need the connection to the
     // holder (see relay.rs), and take over when the holder exits.
     let connecting = app.clone();
-    let lock_path = store_dir.join("connection.lock");
-    tokio::spawn(async move {
-        let lock = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
-            Ok(f) => f,
-            Err(e) => {
-                *connecting.client_error.write().await = format!("could not open {}: {e}", lock_path.display());
-                return;
-            }
-        };
-        let mut waiting = false;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if !waiting {
-                        tracing::info!("another copy holds the WhatsApp connection; waiting for it");
-                        *connecting.client_error.write().await = "Another whatsapp-mcp (another Claude session) holds the WhatsApp connection and \
-                            did not answer to do this. If that session runs an older version, restart it."
-                            .into();
-                        waiting = true;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                }
-                Err(std::fs::TryLockError::Error(e)) => {
-                    *connecting.client_error.write().await = format!("could not lock {}: {e}", lock_path.display());
-                    return;
-                }
-            }
-        }
-        let cfg = ClientConfig { store_dir: store_dir.clone() };
-        let result = WaClient::connect(&cfg, tx).await;
-        // Held for as long as this copy runs
-        std::mem::forget(lock);
-        match result {
-            Ok(client) => {
-                *connecting.client.write().await = Some(client);
-                tracing::info!("connected to WhatsApp");
-                let tools = tools::Tools::for_relay(connecting.clone());
-                let handler: relay::Handler = Arc::new(move |tool, args| {
-                    let tools = tools.clone();
-                    Box::pin(async move { tools.relayed(&tool, args).await })
-                });
-                match relay::serve(&store_dir, handler).await {
-                    Ok(listening) => *connecting.relay.lock().unwrap() = Some(listening),
-                    Err(e) => tracing::warn!("other sessions cannot send through this one: {e}"),
-                }
-            }
-            Err(e) => {
-                tracing::warn!("not connected: {e}");
-                *connecting.client_error.write().await =
-                    format!("{e}. Run `whatsapp-mcp link` in a terminal, then restart the MCP server.");
-            }
-        }
-    });
+    tokio::spawn(async move { hold_connection(connecting, store_dir, tx).await });
 
     let server = tools::Tools::new(app.clone()).serve(stdio()).await?;
     server.waiting().await?;
