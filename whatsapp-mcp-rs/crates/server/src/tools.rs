@@ -387,7 +387,7 @@ impl Tools {
         let args = serde_json::to_value(args).map_err(|e| e.to_string())?;
         // Wait for a holder only while the connection may be changing hands;
         // a copy that could not connect itself says why at once
-        let result = if why == crate::relay::NO_HOLDER || why == crate::STILL_CONNECTING {
+        let result = if [crate::relay::NO_HOLDER, crate::STILL_CONNECTING, crate::SERVICE_DOWN].contains(&why.as_str()) {
             crate::relay::call_waiting(&self.app.paths.store_dir, tool, args).await
         } else {
             crate::relay::call(&self.app.paths.store_dir, tool, args).await

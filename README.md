@@ -101,6 +101,21 @@ The same [settings](#settings) apply. Deletes you made on your phone before link
 `./whatsapp-mcp phone-deletes` (it says how many) and `./whatsapp-mcp phone-deletes --apply`. To build it yourself instead: `cd whatsapp-mcp-rs && cargo build --release`. More in
 [whatsapp-mcp-rs](whatsapp-mcp-rs/README.md).
 
+#### Many apps and sessions, one connection
+
+A WhatsApp login can be connected only once, but every Claude session (and any other MCP client) starts its own copy.
+The copies share the connection: one holds it, and the others pass it the calls that need it (sending, downloads,
+group and contact lookups). By default the first copy started holds it. On a Mac you can instead run it as a service of
+its own, so it holds the connection whatever apps are open. launchd starts it at login and again if it stops:
+
+```bash
+~/whatsapp-mcp/whatsapp-mcp service install    # also: status, restart, stop, start, uninstall
+```
+
+Your apps keep the same MCP setting. Their copies then pass their calls to the service. After you install a new
+version over the program, the service restarts into it within a minute. To link again, run `service stop`, then
+`link`, then `service start`.
+
 ### Go + Python version
 
 You need:

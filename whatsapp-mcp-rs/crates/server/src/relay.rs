@@ -155,6 +155,10 @@ async fn answer(socket: TcpStream, secret: &str, handler: Handler) -> std::io::R
     let (reader, mut writer) = socket.into_split();
     writer.write_all(format!("{}\n", proof(secret)).as_bytes()).await?;
     let line = tokio::time::timeout(CONNECT_TIMEOUT, read_line(reader)).await.map_err(std::io::Error::other)??;
+    if line.is_empty() {
+        // A status check: it only wanted the proof
+        return Ok(());
+    }
     let Ok(request) = serde_json::from_str::<Request>(&line) else {
         return Err(std::io::Error::other("a request that is not JSON"));
     };
@@ -173,6 +177,24 @@ async fn answer(socket: TcpStream, secret: &str, handler: Handler) -> std::io::R
     let mut out = serde_json::to_string(&result)?;
     out.push('\n');
     writer.write_all(out.as_bytes()).await
+}
+
+/// Whether a copy holding the connection answers, proving it knows the secret
+pub async fn holder_answers(store_dir: &Path) -> bool {
+    let Some(address) = std::fs::read(store_dir.join(FILE)).ok().and_then(|b| serde_json::from_slice::<Address>(&b).ok())
+    else {
+        return false;
+    };
+    let Ok(Ok(mut socket)) =
+        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((Ipv4Addr::LOCALHOST, address.port))).await
+    else {
+        return false;
+    };
+    let mut greeting = vec![0u8; 65];
+    let ok = matches!(tokio::time::timeout(CONNECT_TIMEOUT, socket.read_exact(&mut greeting)).await, Ok(Ok(_)))
+        && greeting == format!("{}\n", proof(&address.token)).as_bytes();
+    let _ = socket.shutdown().await;
+    ok
 }
 
 /// Asks the copy holding the connection to do this tool call, waiting for one
@@ -273,6 +295,16 @@ mod tests {
         let r = call_waiting_for(dir.path(), "send_message", Value::Null, Duration::from_secs(1)).await;
         assert_eq!(r.unwrap_err(), Error::NoHolder);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn a_status_check_sees_the_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!holder_answers(dir.path()).await);
+        let holder = serve(dir.path(), echo()).await.unwrap();
+        assert!(holder_answers(dir.path()).await);
+        drop(holder);
+        assert!(!holder_answers(dir.path()).await);
     }
 
     #[tokio::test]
